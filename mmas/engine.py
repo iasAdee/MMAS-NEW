@@ -19,8 +19,8 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
     base_map = {r["item_id"]: float(r["opening_qty"]) for r in conn.execute("SELECT item_id, opening_qty FROM stock_baseline WHERE station_id = ?", (station_id,)).fetchall()}
     del_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_weighed) as t FROM ration_deliveries WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
     pur_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM purchases WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
+    usage_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_used) as t FROM stock_usage_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
     waste_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM waste_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
-    meals_today = int(conn.execute("SELECT COALESCE(SUM(people_served), 0) FROM meal_logs WHERE station_id = ? AND date = ?", (station_id, today_iso())).fetchone()[0] or 0)
 
     out: list[dict[str, Any]] = []
     for item in items:
@@ -28,11 +28,13 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
         opening = base_map.get(iid, 0.0)
         deliveries = del_map.get(iid, 0.0)
         purchases = pur_map.get(iid, 0.0)
+        food_used = round(usage_map.get(iid, 0.0), 2)
         waste = waste_map.get(iid, 0.0)
-        food_used = round((meals_today / 3.0) * float(item["daily_norm_per_person"]), 1)
-        remaining = max(0.0, round(opening + deliveries * 0.25 + purchases * 0.2 - food_used - waste, 1))
+        remaining = max(0.0, round(opening + deliveries + purchases - food_used - waste, 2))
         daily_need = max(0.1, round(headcount * float(item["daily_norm_per_person"]), 2))
         days_of_cover = round(remaining / daily_need, 1)
+        std_price = float(item["standard_price"])
+        stock_value = round(remaining * std_price, 2)
 
         if days_of_cover < 2:
             status, label = "low", "Low - reorder now"
@@ -41,19 +43,20 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
         else:
             status, label = "enough", "Enough"
 
-        norm_var = 14.0 if (station_id == "S19" and iid == "flour") else (11.0 if (station_id == "S13" and iid == "oil") else ((len(item["name"]) % 5) - 2) * 1.5)
+        norm_var = round(((food_used - daily_need) / daily_need) * 100, 1) if food_used > 0 else 0.0
         out.append({
             "item_id": iid,
             "name": item["name"],
             "unit": item["unit"],
             "category": item["category"],
-            "standard_price": float(item["standard_price"]),
-            "opening_qty": round(opening, 1),
-            "deliveries_qty": round(deliveries, 1),
-            "purchases_qty": round(purchases, 1),
+            "standard_price": std_price,
+            "opening_qty": round(opening, 2),
+            "deliveries_qty": round(deliveries, 2),
+            "purchases_qty": round(purchases, 2),
             "food_used_qty": food_used,
-            "waste_qty": round(waste, 1),
+            "waste_qty": round(waste, 2),
             "remaining_qty": remaining,
+            "stock_value": stock_value,
             "daily_need": daily_need,
             "days_of_cover": days_of_cover,
             "status": status,
@@ -62,6 +65,31 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
             "norm_variance_pct": norm_var,
         })
     return out
+
+
+def compute_station_budget(station_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    st = conn.execute("SELECT opening_cash_balance FROM stations WHERE id = ?", (station_id,)).fetchone()
+    opening_balance = float(st["opening_cash_balance"]) if st else 143200.0
+    funds_allocated = float(conn.execute("SELECT COALESCE(SUM(released_amount), 0) FROM fund_releases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+    total_purchases = float(conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM purchases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+    meal_stock_cost = float(conn.execute("SELECT COALESCE(SUM(total_cost), 0) FROM stock_usage_logs WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+    total_allocated = round(opening_balance + funds_allocated, 2)
+    remaining_budget = round(total_allocated - total_purchases, 2)
+    ledger = compute_stock_ledger(station_id)
+    current_stock_value = round(sum(float(x["stock_value"]) for x in ledger), 2)
+    bulk_stock_value = round(sum(float(x["stock_value"]) for x in ledger if x["is_bulk_ration"]), 2)
+    return {
+        "station_id": station_id,
+        "opening_balance": round(opening_balance, 2),
+        "funds_allocated": round(funds_allocated, 2),
+        "total_allocated": total_allocated,
+        "total_purchases": round(total_purchases, 2),
+        "remaining_budget": remaining_budget,
+        "meal_stock_cost": round(meal_stock_cost, 2),
+        "current_stock_value": current_stock_value,
+        "bulk_stock_value": bulk_stock_value,
+    }
 
 
 def compute_warning_score(station_id: str) -> dict[str, Any]:

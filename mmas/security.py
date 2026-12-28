@@ -17,22 +17,22 @@ TOKEN_SECRET = (os.environ.get("SESSION_SECRET") or secrets.token_hex(32)).encod
 TOKEN_TTL_SECONDS = 12 * 60 * 60
 
 ROLE_LABELS: dict[str, str] = {
-    "station_in_charge": "Station in-charge",
+    "station_in_charge": "Station in-charge (SI)",
     "cook": "Cook / Sepoy",
     "committee": "Committee member",
-    "accounts": "Accounts officer",
-    "hq": "HQ officer",
-    "auditor": "Audit inspector",
+    "accounts": "Account Officer",
+    "hq": "HQ Officer (DC)",
+    "auditor": "Audit Inspector (MIS Officer)",
     "mess_member": "Any mess member",
 }
 
 ROLE_ALLOWED_VIEWS: dict[str, list[str]] = {
-    "station_in_charge": ["today", "attendance", "purchases", "ration", "menu", "feedback", "sync"],
+    "station_in_charge": ["today", "attendance", "purchases", "ration", "meals", "menu", "station_report", "feedback", "sync"],
     "cook": ["today", "meals", "menu", "feedback", "sync"],
     "committee": ["today", "committee", "ration", "feedback", "sync"],
     "accounts": ["today", "funds", "reports", "sync"],
-    "hq": ["today", "hq_overview", "menu", "audit", "reports", "purchases", "sync"],
-    "auditor": ["today", "hq_overview", "audit", "reports", "sync"],
+    "hq": ["today", "hq_overview", "menu", "station_report", "audit", "reports", "purchases", "sync"],
+    "auditor": ["today", "hq_overview", "station_report", "audit", "reports", "sync"],
     "mess_member": ["feedback"],
 }
 

@@ -56,12 +56,12 @@ function renderSignIn() {
             <div class="form-row">
               <label for="si-role">I am the…</label>
               <select id="si-role">
-                <option value="station_in_charge">Station in-charge</option>
+                <option value="station_in_charge">Station in-charge (SI)</option>
                 <option value="cook">Cook / Sepoy</option>
                 <option value="committee">Committee member</option>
-                <option value="accounts">Accounts officer</option>
-                <option value="hq">HQ officer (DC Messing)</option>
-                <option value="auditor">Audit inspector</option>
+                <option value="accounts">Account Officer</option>
+                <option value="hq">HQ Officer (DC)</option>
+                <option value="auditor">Audit Inspector (MIS Officer)</option>
                 <option value="mess_member">Any mess member (anonymous rating)</option>
               </select>
             </div>
@@ -228,6 +228,7 @@ async function loadCurrentView() {
       case "ration": return await viewRation(root);
       case "menu": return await viewMenuPlanner(root);
       case "meals": return await viewMeals(root);
+      case "station_report": return await viewStationReport(root);
       case "feedback": return await viewFeedbackInApp(root);
       case "hq_overview": return await viewHqOverview(root);
       case "audit": return await viewAudit(root);
@@ -753,13 +754,20 @@ async function viewPurchases(root) {
   const canEnter = state.user.role === "station_in_charge";
   const isHq = state.user.role === "hq";
 
+  const b = pData.budget || { total_allocated: 0, total_purchases: 0, remaining_budget: 0, current_stock_value: 0, opening_balance: 0, funds_allocated: 0 };
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1>Purchases &amp; shops</h1>
-        <p>Every purchase carries proof; no-bill entries create a numbered weak-proof voucher with a second checker.</p>
+        <p>Every purchase carries proof and immediately reduces your station's remaining allocated budget.</p>
       </div>
       ${stationPickerBar(sid, "pur-st-sel")}
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi teal"><div class="kpi-label">Total allocated budget</div><div class="kpi-val">${fmtRs(b.total_allocated)}</div><div class="kpi-sub">Opening ${fmtRs(b.opening_balance)} + Funds ${fmtRs(b.funds_allocated)}</div></div>
+      <div class="kpi amber"><div class="kpi-label">Spent on purchases</div><div class="kpi-val">${fmtRs(b.total_purchases)}</div><div class="kpi-sub">${pData.purchases.length} bill(s) recorded</div></div>
+      <div class="kpi ${b.remaining_budget >= 0 ? "green" : "red"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val" id="pur-rem-budget">${fmtRs(b.remaining_budget)}</div><div class="kpi-sub">${b.remaining_budget >= 0 ? "Available for purchases" : "Over allocated budget"}</div></div>
+      <div class="kpi"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value)}</div><div class="kpi-sub">Meal usage: ${fmtRs(b.meal_stock_cost || 0)}</div></div>
     </div>
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "new" ? "active" : ""}" id="p-tab-new">New purchase</button>
@@ -840,15 +848,21 @@ async function viewPurchases(root) {
       if (prefill) priceInp.value = usual;
       const qty = Number(qtyInp.value) || 0;
       const pr = Number(priceInp.value) || 0;
-      document.getElementById("pur-total").textContent = fmtRs(qty * pr);
+      const total = qty * pr;
+      const afterBal = Number(b.remaining_budget || 0) - total;
+      document.getElementById("pur-total").textContent = fmtRs(total);
       const warn = document.getElementById("pur-price-warn");
       const diffPct = ((pr - usual) / Math.max(1, usual)) * 100;
+      const balMsg = ` Remaining budget after purchase: ${fmtRs(afterBal)}${afterBal < 0 ? " (exceeds budget!)" : ""}.`;
       if (diffPct > 25) {
         warn.className = "banner red";
-        warn.textContent = `▲ Warning: price is ${diffPct.toFixed(0)}% above usual local rate (Rs ${usual}). This will be visible to HQ.`;
+        warn.textContent = `▲ Warning: price is ${diffPct.toFixed(0)}% above usual local rate (Rs ${usual}). This will be visible to HQ.${balMsg}`;
+      } else if (afterBal < 0) {
+        warn.className = "banner amber";
+        warn.textContent = `✓ Usual price here is about Rs ${usual}. ▲${balMsg}`;
       } else {
         warn.className = "banner green";
-        warn.textContent = `✓ Usual price here is about Rs ${usual}`;
+        warn.textContent = `✓ Usual price here is about Rs ${usual}.${balMsg}`;
       }
     };
     itemSel.onchange = () => updatePrice(true);
@@ -1040,14 +1054,32 @@ async function viewRation(root) {
         <div style="text-align:right;"><span class="st-text ${stCls}">${icon} ${esc(x.label)}</span></div>
       </div>`;
     };
+    const sb = stData.budget || {};
+    const usageLogs = stData.usage_logs || [];
     body.innerHTML = `
       <div class="kpi-grid">
         <div class="kpi red"><div class="kpi-label">Low (&lt;2 days)</div><div class="kpi-val">${stData.summary.low_count}</div></div>
         <div class="kpi amber"><div class="kpi-label">Getting low (&lt;4 days)</div><div class="kpi-val">${stData.summary.amber_count}</div></div>
         <div class="kpi green"><div class="kpi-label">Enough (4+ days)</div><div class="kpi-val">${stData.summary.enough_count}</div></div>
+        <div class="kpi teal"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(sb.current_stock_value || 0)}</div><div class="kpi-sub">Used by logged meals: ${fmtRs(sb.meal_stock_cost || 0)}</div></div>
       </div>
       <div class="card"><div class="card-title">Bulk ration staples</div>${bulk.map(renderRow).join("")}</div>
       <div class="card"><div class="card-title">Other mess stock</div>${others.map(renderRow).join("")}</div>
+      <div class="card">
+        <div class="card-title">Recent stock deductions from logged meals</div>
+        ${usageLogs.length === 0 ? `<p class="subtle">No meal deductions logged yet.</p>` : `
+          <div class="table-wrap"><table>
+            <thead><tr><th>Date</th><th>Dish</th><th>Item</th><th class="num">Qty used</th><th class="num">Value deducted</th><th class="num">Served</th></tr></thead>
+            <tbody>${usageLogs.slice(0, 20).map((u) => `<tr>
+              <td>${esc(u.date)}</td>
+              <td>${esc(u.dish_name)}</td>
+              <td><strong>${esc(u.item_name)}</strong></td>
+              <td class="num">${u.qty_used} ${esc(u.unit)}</td>
+              <td class="num st-red">−${fmtRs(u.total_cost)}</td>
+              <td class="num">${u.people_served}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>`}
+      </div>
     `;
   } else if (tab === "delivery") {
     const members = committeeMembersFor(sid);
@@ -1142,31 +1174,116 @@ async function viewRation(root) {
 // ============================================================
 async function viewMenuPlanner(root) {
   const isHq = state.user.role === "hq";
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+  // STRICT ROLE SEPARATION: Non-HQ roles (Station in-charge, Cook, Auditor) are strictly VIEW-ONLY
+  if (!isHq) {
+    const sid = state.user.station_id || state.selectedStation || "S11";
+    const wk = state.meta.week_start || "2026-12-21";
+    const data = await api(`/api/menus?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`);
+    const stObj = (state.meta?.stations || []).find((s) => s.id === sid) || { id: sid, name: sid, city: "", province: "", distance_km: 0 };
+    if (!data.menu) {
+      root.innerHTML = `
+        <div class="page-head">
+          <div>
+            <h1>Weekly menu (view only)</h1>
+            <p>${esc(stObj.name)} · Week starting ${esc(wk)}</p>
+          </div>
+          ${stationPickerBar(sid, "mn-ro-st")}
+        </div>
+        <div class="banner info"><strong>View only:</strong> Weekly menus are planned and approved by HQ Officer (DC). No menu has been approved yet for ${esc(stObj.name)} for week ${esc(wk)}.</div>
+      `;
+      const sel = document.getElementById("mn-ro-st");
+      if (sel) sel.onchange = () => { state.selectedStation = sel.value; viewMenuPlanner(root); };
+      return;
+    }
+    const m = data.menu;
+    const stats = m.stats || {};
+    const w = m.weather_summary || {};
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>Approved weekly menu (view only)</h1>
+          <p>${esc(stObj.name)} · Week ${esc(m.week_start)} · Approved by ${esc(m.approved_by || "HQ Officer (DC)")}</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          ${stationPickerBar(sid, "mn-ro-st")}
+          <span class="st-text ${m.status === "approved" ? "st-green" : "st-amber"}">${m.status === "approved" ? "✓ Approved by HQ" : "Draft (pending HQ approval)"}</span>
+        </div>
+      </div>
+      <div class="banner info"><strong>View only:</strong> Menus are planned, customized, and approved exclusively by HQ. Follow this plan or log any deviation with a reason in <strong>Log a meal</strong>.</div>
+      <div class="kpi-grid">
+        <div class="kpi teal"><div class="kpi-label">Avg calories / day</div><div class="kpi-val">${Number(stats.avg_calories || 2800).toLocaleString()}</div><div class="kpi-sub">target ${m.target_calories} kcal</div></div>
+        <div class="kpi"><div class="kpi-label">Avg cost / day</div><div class="kpi-val">${fmtRs(stats.avg_cost || 0)}</div><div class="kpi-sub">budget ${fmtRs(m.budget_per_day)}</div></div>
+        <div class="kpi"><div class="kpi-label">Protein &amp; meat days</div><div class="kpi-val">${stats.avg_protein_g || 0} g</div><div class="kpi-sub">${stats.meat_days_count ?? 7}/7 days with meat</div></div>
+        <div class="kpi"><div class="kpi-label">Weather &amp; location</div><div class="kpi-val">${w.temp_c ?? 17}°C</div><div class="kpi-sub">${esc(w.condition || "Regional profile")} · Fit ${stats.location_fit_pct ?? 80}%</div></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Weekly menu grid <span class="subtle" style="font-weight:400;">(click any dish to inspect nutrition &amp; ingredients — read only)</span></div>
+        <div class="menu-grid-wrap">
+          <table>
+            <thead><tr><th>Meal</th>${days.map((d) => `<th>${d}</th>`).join("")}</tr></thead>
+            <tbody>
+              ${[["breakfast","Breakfast (25%)"], ["lunch","Lunch (40%)"], ["dinner","Dinner (35%)"]].map(([mt, label]) => `
+                <tr>
+                  <td style="font-weight:700;white-space:nowrap;">${label}</td>
+                  ${days.map((d) => {
+                    const dish = (m.plan[d] || {})[mt] || { name: "—", calories: 0, protein_g: 0, cost_rs: 0 };
+                    return `<td class="menu-cell" data-day="${d}" data-mt="${mt}">
+                      <div class="menu-dish">${esc(dish.name)}</div>
+                      <div class="menu-meta">${dish.calories} kcal · ${dish.protein_g}g P · Rs ${dish.cost_rs}</div>
+                    </td>`;
+                  }).join("")}
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    const sel = document.getElementById("mn-ro-st");
+    if (sel) sel.onchange = () => { state.selectedStation = sel.value; viewMenuPlanner(root); };
+    root.querySelectorAll(".menu-cell").forEach((cell) => {
+      cell.onclick = () => {
+        const day = cell.getAttribute("data-day");
+        const mt = cell.getAttribute("data-mt");
+        const cur = (m.plan[day] || {})[mt];
+        if (!cur) return;
+        const ingsHtml = (cur.ingredients || []).map((i) => `<tr><td>${esc(i.item_id)}</td><td class="num">${i.qty_per_person} / person</td></tr>`).join("");
+        openModal(`${day} · ${mt.toUpperCase()} (View only)`, `${cur.name} — approved by HQ`, `
+          <div class="banner teal">${cur.calories} kcal · ${cur.protein_g}g P · ${cur.carbs_g}g C · ${cur.fat_g}g F · Rs ${cur.cost_rs}<br><span class="subtle">${esc(cur.nutrition_note || "")}</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Ingredient</th><th class="num">Qty / person</th></tr></thead><tbody>${ingsHtml}</tbody></table></div>
+          <p class="subtle" style="margin-top:10px;">Only HQ Officer (DC) can modify or swap dishes in the weekly menu.</p>
+        `);
+      };
+    });
+    return;
+  }
+
+  // HQ FULL PLANNER MODE
   if (!state.menuResult) {
-    state.menuParams.station_id = state.user.station_id || state.menuParams.station_id || "S11";
+    state.menuParams.station_id = state.menuParams.station_id || state.selectedStation || "S11";
     state.menuResult = await api("/api/menus/generate", { method: "POST", body: state.menuParams });
   }
   const r = state.menuResult;
   const st = r.station;
   const w = r.weather;
-  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const mp = state.menuParams;
 
   root.innerHTML = `
     <div class="page-head">
       <div>
-        <h1>Menu planner</h1>
-        <p>Climate-, location-, nutrition-, budget-, and stock-aware weekly meal recommendation engine.</p>
+        <h1>Menu planner (HQ)</h1>
+        <p>Plan, generate, customize, and approve weekly menus for all stations. Stations see approved menus as view-only.</p>
       </div>
-      ${isHq ? `<div class="btn-group">
+      <div class="btn-group">
         <button type="button" class="btn btn-secondary" id="mn-save-draft">Save as draft</button>
         <button type="button" class="btn btn-primary" id="mn-save-app">Save and approve</button>
-      </div>` : `<span class="subtle">Station view — click any dish to inspect factor scores</span>`}
+      </div>
     </div>
 
     <div class="card">
       <div class="form-grid">
-        <div class="form-row"><label for="mp-st">Station</label><select id="mp-st" ${["station_in_charge", "cook"].includes(state.user.role) ? "disabled" : ""}>${stationOptionsHtml(mp.station_id)}</select></div>
+        <div class="form-row"><label for="mp-st">Station</label><select id="mp-st">${stationOptionsHtml(mp.station_id)}</select></div>
         <div class="form-row"><label for="mp-cal">Calories / person / day</label><input type="number" step="50" id="mp-cal" value="${mp.target_calories}" /></div>
         <div class="form-row"><label for="mp-bud">Food budget / day (Rs)</label><input type="number" step="10" id="mp-bud" value="${mp.budget_per_day}" /></div>
         <div class="form-row"><label for="mp-loc">Location importance</label>
@@ -1286,32 +1403,30 @@ async function viewMenuPlanner(root) {
     viewMenuPlanner(root);
   };
 
-  if (isHq) {
-    const saveMenu = async (status) => {
-      try {
-        const res = await api("/api/menus/save", {
-          method: "POST",
-          body: {
-            station_id: state.menuParams.station_id,
-            week_start: state.menuParams.week_start,
-            status,
-            target_calories: state.menuParams.target_calories,
-            budget_per_day: state.menuParams.budget_per_day,
-            location_importance: state.menuParams.location_importance,
-            activity_profile: state.menuParams.activity_profile,
-            weather_mode: state.menuParams.weather_mode,
-            weather: r.weather,
-            plan: r.plan,
-            shopping_list: r.shopping_list,
-            stats: r.stats,
-          },
-        });
-        toast(res.message, "ok");
-      } catch (err) { toast(err.message, "err"); }
-    };
-    document.getElementById("mn-save-draft").onclick = () => saveMenu("draft");
-    document.getElementById("mn-save-app").onclick = () => saveMenu("approved");
-  }
+  const saveMenu = async (status) => {
+    try {
+      const res = await api("/api/menus/save", {
+        method: "POST",
+        body: {
+          station_id: state.menuParams.station_id,
+          week_start: state.menuParams.week_start,
+          status,
+          target_calories: state.menuParams.target_calories,
+          budget_per_day: state.menuParams.budget_per_day,
+          location_importance: state.menuParams.location_importance,
+          activity_profile: state.menuParams.activity_profile,
+          weather_mode: state.menuParams.weather_mode,
+          weather: r.weather,
+          plan: r.plan,
+          shopping_list: r.shopping_list,
+          stats: r.stats,
+        },
+      });
+      toast(res.message, "ok");
+    } catch (err) { toast(err.message, "err"); }
+  };
+  document.getElementById("mn-save-draft").onclick = () => saveMenu("draft");
+  document.getElementById("mn-save-app").onclick = () => saveMenu("approved");
 
   root.querySelectorAll(".menu-cell").forEach((cell) => {
     cell.onclick = () => {
@@ -1340,7 +1455,6 @@ async function viewMenuPlanner(root) {
           const picked = alts.find((x) => x.id === sb.getAttribute("data-swap-id"));
           if (picked) {
             state.menuResult.plan[day][mt] = picked;
-            // Recompute day totals
             const m = state.menuResult.plan[day];
             const dt = state.menuResult.daily_totals.find((x) => x.day === day);
             if (dt) {
@@ -1359,7 +1473,7 @@ async function viewMenuPlanner(root) {
 }
 
 // ============================================================
-// WORKFLOW 11: MEAL SERVICE LOG (COOK / SEPOY)
+// WORKFLOW 11: MEAL SERVICE LOG (STATION IN-CHARGE & COOK)
 // ============================================================
 async function viewMeals(root) {
   const sid = state.user.station_id || state.selectedStation;
@@ -1369,15 +1483,24 @@ async function viewMeals(root) {
   const slot = state.mealSlot;
   const existing = loggedMap[slot];
   const planned = data.planned_menu[slot] || "Approved meal";
-  const canLog = state.user.role === "cook";
+  const canLog = ["station_in_charge", "cook"].includes(state.user.role);
+  const b = data.budget || {};
+  const allDishes = data.dishes || [];
+  const slotDishes = allDishes.filter((d) => d.meal_type === slot);
+  const matchedPlanned = allDishes.find((d) => d.name.toLowerCase() === planned.toLowerCase()) || slotDishes[0] || allDishes[0];
 
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1>Log a meal</h1>
-        <p>Record what was served, how many ate, and a photo of the food.</p>
+        <p>Logging a meal automatically deducts the ingredients used from stock and updates your stock value balance.</p>
       </div>
       <div class="subtle">Present today: <strong>${data.people_present}</strong></div>
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi teal"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">Updates immediately when meal is saved</div></div>
+      <div class="kpi amber"><div class="kpi-label">Meal stock consumed</div><div class="kpi-val">${fmtRs(b.meal_stock_cost || 0)}</div><div class="kpi-sub">${data.logs.length} of 3 meals logged today</div></div>
+      <div class="kpi green"><div class="kpi-label">Remaining cash budget</div><div class="kpi-val">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">Allocated ${fmtRs(b.total_allocated || 0)}</div></div>
     </div>
     <div class="card">
       <div class="card-title"><span class="step-num">1</span> Which meal?</div>
@@ -1389,44 +1512,77 @@ async function viewMeals(root) {
       </div>
 
       ${existing ? `
-        <div class="banner green">✓ ${slot.toUpperCase()} already logged for ${esc(data.date)} — ${existing.people_served} served (${esc(existing.actual_menu)}).
+        <div class="banner green">✓ ${slot.toUpperCase()} already logged for ${esc(data.date)} — ${existing.people_served} served (${esc(existing.actual_menu)}). Stock value deducted: <strong>${fmtRs(existing.meal_stock_cost || 0)}</strong>.
         ${existing.photo_reused_flag ? `<br><span class="st-text st-red">▲ Photo fingerprint matched an earlier upload.</span>` : ""}</div>
+        ${(existing.stock_deductions || []).length ? `
+          <div class="card-title" style="margin-top:12px;">Stock deducted for this meal</div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Ingredient</th><th class="num">Qty deducted</th><th class="num">Value deducted</th></tr></thead>
+            <tbody>${existing.stock_deductions.map((d) => `<tr><td><strong>${esc(d.item_name)}</strong></td><td class="num">${d.qty_used} ${esc(d.unit)}</td><td class="num st-red">−${fmtRs(d.total_cost)}</td></tr>`).join("")}</tbody>
+          </table></div>` : ""}
       ` : `
         <div class="card-title"><span class="step-num">2</span> What was served for ${slot}?</div>
-        <div class="banner info"><strong>Approved menu for today:</strong> ${esc(planned)}</div>
+        <div class="banner info"><strong>HQ-approved menu for today:</strong> ${esc(planned)}</div>
         <div class="radio-row">
           <label class="radio-label"><input type="radio" name="ml-plan" value="yes" checked /> Yes, as planned</label>
           <label class="radio-label"><input type="radio" name="ml-plan" value="no" /> No, it was different</label>
         </div>
         <div id="ml-dev-fields" class="hidden form-grid">
-          <div class="form-row"><label for="ml-actual">Actual menu served</label><input type="text" id="ml-actual" placeholder="e.g. Daal moong + roti" /></div>
+          <div class="form-row"><label for="ml-dish">Select dish served (for exact stock deduction)</label>
+            <select id="ml-dish">${allDishes.map((d) => `<option value="${esc(d.id)}" ${matchedPlanned && d.id === matchedPlanned.id ? "selected" : ""}>[${esc(d.meal_type)}] ${esc(d.name)}</option>`).join("")}</select>
+          </div>
+          <div class="form-row"><label for="ml-actual">Actual menu label (optional override)</label><input type="text" id="ml-actual" placeholder="Leave blank to use selected dish" /></div>
           <div class="form-row"><label for="ml-reason">Reason for change</label><input type="text" id="ml-reason" placeholder="e.g. Fresh chicken delayed" /></div>
         </div>
         <div class="card-title" style="margin-top:10px;"><span class="step-num">3</span> How many people ate?</div>
         <div class="form-row" style="max-width:220px;">
-          <input type="number" id="ml-served" value="${data.people_present}" />
+          <input type="number" id="ml-served" value="${data.people_present}" min="1" />
           <div id="ml-hc-warn" class="subtle">Matches present headcount (${data.people_present}).</div>
         </div>
-        <div class="card-title" style="margin-top:10px;"><span class="step-num">4</span> Photo of the food</div>
+        <div id="ml-deduct-preview" class="banner teal" style="margin-top:10px;"></div>
+        <div class="card-title" style="margin-top:10px;"><span class="step-num">4</span> Photo of the food (proof)</div>
         <input type="file" id="ml-photo" accept="image/*" />
         ${state.mealPhoto ? `<img src="${esc(state.mealPhoto)}" class="photo-preview" alt="Meal preview" />` : ""}
         <div id="ml-msg"></div>
-        <button type="button" class="btn btn-primary" id="ml-save-btn" style="margin-top:12px;" ${canLog ? "" : "disabled"}>Save ${slot}</button>
+        <button type="button" class="btn btn-primary" id="ml-save-btn" style="margin-top:12px;" ${canLog ? "" : "disabled"}>Save ${slot} &amp; deduct stock</button>
       `}
     </div>
   `;
   root.querySelectorAll("[data-slot]").forEach((b) => { b.onclick = () => { state.mealSlot = b.getAttribute("data-slot"); viewMeals(root); }; });
   if (!existing) {
+    const updatePreview = () => {
+      const asPlanned = document.querySelector('input[name="ml-plan"]:checked').value === "yes";
+      const dishSel = document.getElementById("ml-dish");
+      const dish = asPlanned ? matchedPlanned : (allDishes.find((d) => d.id === dishSel.value) || matchedPlanned);
+      const served = Number(document.getElementById("ml-served").value) || 0;
+      const box = document.getElementById("ml-deduct-preview");
+      if (!dish || served <= 0) { box.innerHTML = ""; return; }
+      let tot = 0;
+      const parts = (dish.ingredients || []).map((i) => {
+        const q = Math.round(served * Number(i.qty_per_person) * 100) / 100;
+        const val = q * Number(i.standard_price || 100);
+        tot += val;
+        return `${esc(i.item_name)}: <strong>${q} ${esc(i.unit)}</strong>`;
+      });
+      box.innerHTML = `<strong>Live stock deduction preview (${esc(dish.name)} × ${served}):</strong> ${parts.join(" · ")}<br>Est. stock value balance reduction: <strong>−${fmtRs(tot)}</strong>`;
+    };
     document.querySelectorAll('input[name="ml-plan"]').forEach((r) => {
-      r.onchange = () => document.getElementById("ml-dev-fields").classList.toggle("hidden", r.value === "yes");
+      r.onchange = () => {
+        document.getElementById("ml-dev-fields").classList.toggle("hidden", r.value === "yes");
+        updatePreview();
+      };
     });
+    const dishSel = document.getElementById("ml-dish");
+    if (dishSel) dishSel.onchange = updatePreview;
     document.getElementById("ml-served").oninput = (e) => {
       const n = Number(e.target.value) || 0;
       const pct = Math.abs(n - data.people_present) / Math.max(1, data.people_present);
       const w = document.getElementById("ml-hc-warn");
       if (pct > 0.15) { w.className = "st-text st-red"; w.textContent = `▲ Differs >15% from present staff (${data.people_present}).`; }
       else { w.className = "subtle"; w.textContent = `Within 15% of present headcount (${data.people_present}).`; }
+      updatePreview();
     };
+    updatePreview();
     document.getElementById("ml-photo").onchange = (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -1436,6 +1592,9 @@ async function viewMeals(root) {
     };
     document.getElementById("ml-save-btn").onclick = async () => {
       const asPlanned = document.querySelector('input[name="ml-plan"]:checked').value === "yes";
+      const chosenDishId = asPlanned ? (matchedPlanned ? matchedPlanned.id : "") : document.getElementById("ml-dish").value;
+      const chosenDish = allDishes.find((d) => d.id === chosenDishId);
+      const customLabel = asPlanned ? "" : (document.getElementById("ml-actual").value.trim() || (chosenDish ? chosenDish.name : ""));
       try {
         const res = await api("/api/meals", {
           method: "POST",
@@ -1444,7 +1603,8 @@ async function viewMeals(root) {
             date: data.date,
             meal_type: slot,
             served_as_planned: asPlanned,
-            actual_menu: asPlanned ? "" : document.getElementById("ml-actual").value.trim(),
+            dish_id: chosenDishId,
+            actual_menu: customLabel,
             deviation_reason: asPlanned ? "" : document.getElementById("ml-reason").value.trim(),
             people_served: Number(document.getElementById("ml-served").value),
             photo_data: state.mealPhoto,
@@ -1628,80 +1788,758 @@ function bindFeedbackEvents(isKiosk) {
 }
 
 // ============================================================
-// WORKFLOW 14: HQ OVERVIEW & 14-CHECK DOSSIER
+// WORKFLOW 14: HQ OVERVIEW — PAKISTAN MAP, MULTI-FILTERS & DOSSIER
 // ============================================================
-async function viewHqOverview(root) {
-  const data = await api("/api/hq/overview");
-  root.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1>HQ overview</h1>
-        <p>Where to look first. Scores are prompts to check, never proof.</p>
-      </div>
-    </div>
-    <div class="kpi-grid">
-      <div class="kpi red"><div class="kpi-label">High priority (≥22)</div><div class="kpi-val">${data.summary.high}</div></div>
-      <div class="kpi amber"><div class="kpi-label">Medium (9–21)</div><div class="kpi-val">${data.summary.medium}</div></div>
-      <div class="kpi green"><div class="kpi-label">Low (&lt;9)</div><div class="kpi-val">${data.summary.low}</div></div>
-      <div class="kpi"><div class="kpi-label">Pending shops / sync</div><div class="kpi-val">${data.summary.pending_shops} / ${data.summary.flagged_sync}</div><div class="kpi-sub">${data.summary.overdue_findings} overdue finding(s)</div></div>
-    </div>
-    <div class="card">
-      <div class="card-title">All ${data.stations.length} stations · click any station for 14-check breakdown</div>
-      <div class="station-grid">
-        ${data.stations.map((s) => `
-          <button type="button" class="st-tile ${s.level.toLowerCase()}" data-st-id="${esc(s.station_id)}">
-            <div class="st-tile-top"><span>${esc(s.station_id)}</span><span>${esc(s.level)}</span></div>
-            <div class="st-tile-name">${esc(s.short_name)}</div>
-            <div class="st-tile-score">${s.score}</div>
-          </button>`).join("")}
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title">Look at these first</div>
-      <div class="alert-list">
-        ${data.look_first.map((s) => `
-          <div class="alert-card ${s.level.toLowerCase()}" data-st-id="${esc(s.station_id)}">
-            <div style="font-weight:700;font-size:14.5px;">${esc(s.station_id)} ${esc(s.station_name)} — ${esc(s.level)} warning, score ${s.score}</div>
-            ${s.top_reasons.slice(0, 3).map((r) => `<div class="muted" style="font-size:13px;margin-top:3px;">• ${esc(r.reason)} (+${r.points})</div>`).join("")}
-          </div>`).join("")}
-      </div>
-      <div class="banner info" style="margin-top:14px;margin-bottom:0;">${esc(data.disclaimer)}</div>
-    </div>
-  `;
-  root.querySelectorAll("[data-st-id]").forEach((el) => {
-    el.onclick = () => openStationDossier(el.getAttribute("data-st-id"));
-  });
+const hqOverviewState = {
+  search: "",
+  province: "",
+  stationType: "",
+  level: "",
+  signal: "",
+  geography: "",
+  reportStatus: "",
+  flagFilter: "",
+  minScore: 0,
+  sortBy: "score_desc",
+  viewMode: "map_split", // map_split | map_only | grid | table
+  colorBy: "score",
+  sizeBy: "score",
+  labelMode: "both",
+  selectedStationId: null,
+  mapView: null, // { x, y, w, h, preset }
+};
+
+function hqMatchesFilters(s, f) {
+  if (f.search) {
+    const q = f.search.toLowerCase();
+    const topR = (s.top_reasons || []).map((r) => r.reason).join(" ");
+    const blob = `${s.station_id} ${s.station_name} ${s.short_name} ${s.city} ${s.province} ${topR}`.toLowerCase();
+    if (!blob.includes(q)) return false;
+  }
+  if (f.province && s.province !== f.province) return false;
+  if (f.stationType && s.station_type !== f.stationType) return false;
+  if (f.level && s.level !== f.level) return false;
+  if (f.signal && s.signal_quality !== f.signal) return false;
+  if (f.geography === "coastal" && !s.is_coastal) return false;
+  if (f.geography === "inland" && s.is_coastal) return false;
+  if (f.reportStatus && (s.latest_report_status || "none") !== f.reportStatus) return false;
+  if (Number(s.score || 0) < Number(f.minScore || 0)) return false;
+
+  switch (f.flagFilter) {
+    case "weak_proof": if (!s.weak_proof_count) return false; break;
+    case "shortage": if (!s.shortage_count && !(s.max_shortage_pct > 1)) return false; break;
+    case "deviation": if (!s.deviations_count) return false; break;
+    case "high_price": if (!s.high_price_count) return false; break;
+    case "overdue": if (!s.overdue_findings) return false; break;
+    case "remote_20": if ((s.distance_km || 0) <= 20) return false; break;
+    case "report_missing": if (s.latest_report_status && s.latest_report_status !== "none") return false; break;
+    case "report_sent": if (!s.latest_report_status || s.latest_report_status === "none") return false; break;
+    case "pending_sunday": if (s.has_sunday_count) return false; break;
+    case "low_rating": if (s.feedback_avg === null || s.feedback_avg === undefined || s.feedback_avg >= 3.5) return false; break;
+    default: break;
+  }
+  return true;
 }
 
-async function openStationDossier(sid) {
+function hqSortStations(list, sortBy) {
+  const arr = [...list];
+  const cmp = {
+    score_desc: (a, b) => b.score - a.score || a.station_id.localeCompare(b.station_id),
+    score_asc: (a, b) => a.score - b.score || a.station_id.localeCompare(b.station_id),
+    id_asc: (a, b) => a.station_id.localeCompare(b.station_id),
+    spend_desc: (a, b) => (b.weekly_spend || 0) - (a.weekly_spend || 0),
+    budget_desc: (a, b) => (b.budget_used_pct || 0) - (a.budget_used_pct || 0),
+    weak_desc: (a, b) => (b.weak_proof_count || 0) - (a.weak_proof_count || 0) || b.score - a.score,
+    personnel_desc: (a, b) => (b.personnel_count || 0) - (a.personnel_count || 0),
+    distance_desc: (a, b) => (b.distance_km || 0) - (a.distance_km || 0),
+    meals_desc: (a, b) => (b.meals_logged || 0) - (a.meals_logged || 0),
+    price_desc: (a, b) => (b.price_index || 0) - (a.price_index || 0),
+  };
+  arr.sort(cmp[sortBy] || cmp.score_desc);
+  return arr;
+}
+
+function hqExportCsv(stations, weekStart) {
+  const cols = [
+    "station_id", "station_name", "station_type", "city", "province", "lat", "lon",
+    "signal_quality", "distance_km", "personnel_count", "score", "level",
+    "total_allocated", "weekly_spend", "total_purchases", "remaining_budget", "budget_used_pct",
+    "weak_proof_count", "high_price_count", "shortage_count", "max_shortage_pct",
+    "meals_logged", "meals_served", "deviations_count", "attendance_days_logged",
+    "feedback_count", "feedback_avg", "open_findings", "overdue_findings", "latest_report_status",
+  ];
+  const escCsv = (v) => {
+    const s = v === null || v === undefined ? "" : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [cols.join(",")];
+  for (const st of stations) {
+    lines.push(cols.map((c) => escCsv(st[c])).join(","));
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `MMAS_overview_${weekStart || "week"}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function viewHqOverview(root) {
+  const data = await api("/api/hq/overview");
+  const allStations = data.stations || [];
+  if (!hqOverviewState.mapView && window.MMASMap) {
+    const vb = window.MMASMap.getPresetViewBox("all");
+    hqOverviewState.mapView = { ...vb, preset: "all" };
+  }
+
+  function countActiveFilters() {
+    const f = hqOverviewState;
+    let n = 0;
+    if (f.search) n++;
+    if (f.province) n++;
+    if (f.stationType) n++;
+    if (f.level) n++;
+    if (f.signal) n++;
+    if (f.geography) n++;
+    if (f.reportStatus) n++;
+    if (f.flagFilter) n++;
+    if (Number(f.minScore) > 0) n++;
+    return n;
+  }
+
+  function renderOverview() {
+    const f = hqOverviewState;
+    const filtered = hqSortStations(allStations.filter((s) => hqMatchesFilters(s, f)), f.sortBy);
+    const visIds = new Set(filtered.map((s) => s.station_id));
+    const activeCount = countActiveFilters();
+
+    const highCnt = filtered.filter((s) => s.level === "High").length;
+    const medCnt = filtered.filter((s) => s.level === "Medium").length;
+    const lowCnt = filtered.filter((s) => s.level === "Low").length;
+    const avgScore = filtered.length ? (filtered.reduce((a, s) => a + Number(s.score || 0), 0) / filtered.length).toFixed(1) : "0.0";
+    const totalSpend = filtered.reduce((a, s) => a + Number(s.weekly_spend || 0), 0);
+    const totalMeals = filtered.reduce((a, s) => a + Number(s.meals_served || 0), 0);
+    const totalWeak = filtered.reduce((a, s) => a + Number(s.weak_proof_count || 0), 0);
+    const totalShort = filtered.reduce((a, s) => a + Number(s.shortage_count || 0), 0);
+    const totalPers = filtered.reduce((a, s) => a + Number(s.personnel_count || 0), 0);
+    const repSent = filtered.filter((s) => s.latest_report_status && s.latest_report_status !== "none").length;
+
+    // Province stats (always computed over ALL stations so bars stay clickable to filter)
+    const provinces = ["Punjab", "Sindh", "KP", "Balochistan"];
+    const provStats = provinces.map((pr) => {
+      const items = allStations.filter((s) => s.province === pr);
+      const avg = items.length ? items.reduce((a, x) => a + Number(x.score || 0), 0) / items.length : 0;
+      const hi = items.filter((x) => x.level === "High").length;
+      return { name: pr, count: items.length, avg: Number(avg.toFixed(1)), high: hi };
+    });
+    const maxProvAvg = Math.max(10, ...provStats.map((p) => p.avg));
+
+    const lookFirst = filtered.filter((s) => s.score >= 9).slice(0, 8);
+    const legendItems = window.MMASMap ? window.MMASMap.legendForColorBy(f.colorBy) : [];
+
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>HQ overview</h1>
+          <p>Interactive Pakistan map &amp; multi-filter weekly performance dashboard (${esc(data.week_start)} to ${esc(data.week_end)}). Scores are prompts to check, never proof.</p>
+        </div>
+        <div class="btn-group">
+          <div class="tabs" style="margin:0;">
+            <button type="button" class="tab-btn ${f.viewMode === "map_split" ? "active" : ""}" data-vm="map_split">Map + Insights</button>
+            <button type="button" class="tab-btn ${f.viewMode === "map_only" ? "active" : ""}" data-vm="map_only">Full Map</button>
+            <button type="button" class="tab-btn ${f.viewMode === "grid" ? "active" : ""}" data-vm="grid">Station Grid</button>
+            <button type="button" class="tab-btn ${f.viewMode === "table" ? "active" : ""}" data-vm="table">Data Table</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="hq-export-csv">Export CSV</button>
+        </div>
+      </div>
+
+      <!-- Multi-faceted filter toolbar -->
+      <div class="card hq-filter-card">
+        <div class="hq-filter-top">
+          <div class="hq-search-box">
+            <span class="hq-search-icon">⌕</span>
+            <input type="text" id="hq-f-search" placeholder="Search ID, station name, city, or issue..." value="${esc(f.search)}" />
+          </div>
+          <div class="btn-group">
+            <span class="subtle">Showing <strong>${filtered.length}</strong> of ${allStations.length} stations${activeCount ? ` · ${activeCount} filter(s) active` : ""}</span>
+            ${activeCount ? `<button type="button" class="btn btn-secondary btn-sm" id="hq-f-reset">Reset filters</button>` : ""}
+          </div>
+        </div>
+
+        <div class="hq-filter-grid">
+          <div class="hq-filter-field">
+            <label for="hq-f-prov">Province</label>
+            <select id="hq-f-prov">
+              <option value="">All provinces</option>
+              ${provinces.map((p) => `<option value="${p}" ${f.province === p ? "selected" : ""}>${p}</option>`).join("")}
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-type">Station type</label>
+            <select id="hq-f-type">
+              <option value="">All types</option>
+              ${["DES", "MES", "Sub-Office", "HQ"].map((t) => `<option value="${t}" ${f.stationType === t ? "selected" : ""}>${t}</option>`).join("")}
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-level">Warning level</label>
+            <select id="hq-f-level">
+              <option value="">All levels</option>
+              <option value="High" ${f.level === "High" ? "selected" : ""}>High (≥22)</option>
+              <option value="Medium" ${f.level === "Medium" ? "selected" : ""}>Medium (9–21)</option>
+              <option value="Low" ${f.level === "Low" ? "selected" : ""}>Low (&lt;9)</option>
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-signal">Signal quality</label>
+            <select id="hq-f-signal">
+              <option value="">All signals</option>
+              <option value="good" ${f.signal === "good" ? "selected" : ""}>Good (24h)</option>
+              <option value="weak" ${f.signal === "weak" ? "selected" : ""}>Weak (72h)</option>
+              <option value="remote" ${f.signal === "remote" ? "selected" : ""}>Remote (120h)</option>
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-geo">Geography</label>
+            <select id="hq-f-geo">
+              <option value="">Coastal &amp; Inland</option>
+              <option value="coastal" ${f.geography === "coastal" ? "selected" : ""}>Coastal only</option>
+              <option value="inland" ${f.geography === "inland" ? "selected" : ""}>Inland only</option>
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-rep">Weekly report</label>
+            <select id="hq-f-rep">
+              <option value="">Any report status</option>
+              <option value="approved" ${f.reportStatus === "approved" ? "selected" : ""}>Approved</option>
+              <option value="submitted" ${f.reportStatus === "submitted" ? "selected" : ""}>Submitted</option>
+              <option value="audit_flagged" ${f.reportStatus === "audit_flagged" ? "selected" : ""}>Audit flagged</option>
+              <option value="returned" ${f.reportStatus === "returned" ? "selected" : ""}>Returned</option>
+              <option value="none" ${f.reportStatus === "none" ? "selected" : ""}>Not submitted</option>
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-sort">Sort by</label>
+            <select id="hq-f-sort">
+              <option value="score_desc" ${f.sortBy === "score_desc" ? "selected" : ""}>Highest score</option>
+              <option value="score_asc" ${f.sortBy === "score_asc" ? "selected" : ""}>Lowest score</option>
+              <option value="id_asc" ${f.sortBy === "id_asc" ? "selected" : ""}>Station ID</option>
+              <option value="spend_desc" ${f.sortBy === "spend_desc" ? "selected" : ""}>Highest weekly spend</option>
+              <option value="budget_desc" ${f.sortBy === "budget_desc" ? "selected" : ""}>Highest budget used %</option>
+              <option value="weak_desc" ${f.sortBy === "weak_desc" ? "selected" : ""}>Most weak proofs</option>
+              <option value="personnel_desc" ${f.sortBy === "personnel_desc" ? "selected" : ""}>Most personnel</option>
+              <option value="distance_desc" ${f.sortBy === "distance_desc" ? "selected" : ""}>Farthest (km)</option>
+              <option value="meals_desc" ${f.sortBy === "meals_desc" ? "selected" : ""}>Most meals logged</option>
+              <option value="price_desc" ${f.sortBy === "price_desc" ? "selected" : ""}>Highest price index</option>
+            </select>
+          </div>
+          <div class="hq-filter-field">
+            <label for="hq-f-minscore">Min score: <span id="hq-f-minscore-val">${f.minScore}</span></label>
+            <input type="range" id="hq-f-minscore" min="0" max="40" step="1" value="${f.minScore}" />
+          </div>
+        </div>
+
+        <div class="hq-chip-row">
+          <span class="subtle" style="margin-right:4px;font-weight:700;">Quick flags:</span>
+          ${[
+            ["", "All"],
+            ["weak_proof", "Weak proofs"],
+            ["shortage", "Ration shortage"],
+            ["deviation", "Meal deviations"],
+            ["high_price", "High price >25%"],
+            ["overdue", "Overdue findings"],
+            ["remote_20", "Distance >20 km"],
+            ["report_sent", "Report sent"],
+            ["report_missing", "Report missing"],
+            ["pending_sunday", "Pending Sunday count"],
+            ["low_rating", "Low rating (<3.5)"],
+          ].map(([val, lbl]) => `<button type="button" class="hq-chip ${f.flagFilter === val ? "active" : ""}" data-flag="${val}">${lbl}</button>`).join("")}
+        </div>
+      </div>
+
+      <!-- Dynamic KPI Strip reflecting current filter selection -->
+      <div class="kpi-grid">
+        <div class="kpi red" style="cursor:pointer;" data-kpi-lvl="High"><div class="kpi-label">High priority (≥22)</div><div class="kpi-val">${highCnt}</div><div class="kpi-sub">avg score: ${avgScore}</div></div>
+        <div class="kpi amber" style="cursor:pointer;" data-kpi-lvl="Medium"><div class="kpi-label">Medium (9–21)</div><div class="kpi-val">${medCnt}</div><div class="kpi-sub">${lowCnt} low-priority</div></div>
+        <div class="kpi green" style="cursor:pointer;" data-kpi-lvl="Low"><div class="kpi-label">Low (&lt;9)</div><div class="kpi-val">${lowCnt}</div><div class="kpi-sub">${totalPers.toLocaleString()} personnel</div></div>
+        <div class="kpi teal"><div class="kpi-label">Weekly spend</div><div class="kpi-val" style="font-size:21px;">${fmtRs(totalSpend)}</div><div class="kpi-sub">${totalMeals.toLocaleString()} meals served</div></div>
+        <div class="kpi ${totalWeak > 0 ? "amber" : "green"}"><div class="kpi-label">Weak proofs / shortages</div><div class="kpi-val">${totalWeak} / ${totalShort}</div><div class="kpi-sub">${repSent} of ${filtered.length} report(s) sent</div></div>
+        <div class="kpi"><div class="kpi-label">Shops / Sync / Overdue</div><div class="kpi-val">${data.summary.pending_shops} / ${data.summary.flagged_sync} / ${data.summary.overdue_findings}</div><div class="kpi-sub">pending HQ action</div></div>
+      </div>
+
+      ${f.viewMode === "map_split" || f.viewMode === "map_only" ? `
+        <div class="hq-main-split ${f.viewMode === "map_only" ? "map-only" : ""}">
+          <div class="card pk-map-card">
+            <div class="pk-map-head">
+              <div class="card-title" style="margin:0;">Pakistan DES / MES Locations (${filtered.length} highlighted)</div>
+              <div class="pk-map-controls">
+                <select id="pk-color-by" title="Color circles by">
+                  <option value="score" ${f.colorBy === "score" ? "selected" : ""}>Color: Warning score</option>
+                  <option value="budget_used_pct" ${f.colorBy === "budget_used_pct" ? "selected" : ""}>Color: Budget used %</option>
+                  <option value="weak_proof_count" ${f.colorBy === "weak_proof_count" ? "selected" : ""}>Color: Proof/price flags</option>
+                  <option value="deviations_count" ${f.colorBy === "deviations_count" ? "selected" : ""}>Color: Meal deviations</option>
+                  <option value="shortage_count" ${f.colorBy === "shortage_count" ? "selected" : ""}>Color: Ration shortages</option>
+                  <option value="report_status" ${f.colorBy === "report_status" ? "selected" : ""}>Color: Report status</option>
+                  <option value="signal_quality" ${f.colorBy === "signal_quality" ? "selected" : ""}>Color: Signal quality</option>
+                </select>
+                <select id="pk-size-by" title="Size circles by">
+                  <option value="score" ${f.sizeBy === "score" ? "selected" : ""}>Size: Score</option>
+                  <option value="personnel_count" ${f.sizeBy === "personnel_count" ? "selected" : ""}>Size: Personnel</option>
+                  <option value="weekly_spend" ${f.sizeBy === "weekly_spend" ? "selected" : ""}>Size: Weekly spend</option>
+                  <option value="uniform" ${f.sizeBy === "uniform" ? "selected" : ""}>Size: Uniform</option>
+                </select>
+                <select id="pk-label-mode" title="Marker labels">
+                  <option value="both" ${f.labelMode === "both" ? "selected" : ""}>Labels: ID + Value</option>
+                  <option value="score" ${f.labelMode === "score" ? "selected" : ""}>Labels: Value only</option>
+                  <option value="id" ${f.labelMode === "id" ? "selected" : ""}>Labels: ID only</option>
+                  <option value="none" ${f.labelMode === "none" ? "selected" : ""}>Labels: Clean</option>
+                </select>
+                <div class="pk-zoom-group">
+                  <button type="button" class="pk-zoom-btn" id="pk-zoom-in" title="Zoom in">+</button>
+                  <button type="button" class="pk-zoom-btn" id="pk-zoom-out" title="Zoom out">−</button>
+                  <button type="button" class="pk-zoom-btn" id="pk-zoom-reset" title="Reset view">Reset</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pk-focus-bar">
+              ${(window.MMASMap ? window.MMASMap.FOCUS_PRESETS : []).map((p) => `
+                <button type="button" class="pk-focus-btn ${(f.mapView && f.mapView.preset === p.id) ? "active" : ""}" data-pk-preset="${p.id}">${esc(p.label)}</button>
+              `).join("")}
+            </div>
+
+            <div class="pk-map-stage" id="pk-map-stage"></div>
+
+            <div class="pk-legend">
+              <div class="pk-legend-items">
+                ${legendItems.map(([clr, txt]) => `<span><span class="pk-dot" style="background:${clr};"></span>${esc(txt)}</span>`).join("")}
+              </div>
+              <span class="subtle">Scroll to zoom · Drag to pan · Click any circle for full score &amp; weekly report</span>
+            </div>
+          </div>
+
+          ${f.viewMode === "map_split" ? `
+            <div class="hq-side-panel">
+              <div class="card">
+                <div class="card-title">Province breakdown <span class="subtle" style="margin-left:auto;font-weight:500;">click to filter</span></div>
+                ${provStats.map((ps) => {
+                  const pct = Math.min(100, Math.round((ps.avg / maxProvAvg) * 100));
+                  const barClr = ps.avg >= 22 ? "#dc2626" : ps.avg >= 9 ? "#d97706" : "#15803d";
+                  return `
+                    <div class="prov-bar-row ${f.province === ps.name ? "active" : ""}" data-prov-pick="${ps.name}">
+                      <div><strong>${ps.name}</strong> <span class="subtle">(${ps.count})</span></div>
+                      <div class="prov-bar-track"><div class="prov-bar-fill" style="width:${pct}%;background:${barClr};"></div></div>
+                      <div class="num subtle"><strong>${ps.avg}</strong> avg${ps.high ? ` · <span class="st-red">${ps.high}H</span>` : ""}</div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+
+              <div class="card" style="flex:1;display:flex;flex-direction:column;">
+                <div class="card-title">Priority stations (${lookFirst.length})</div>
+                <div class="hq-scroll-list">
+                  ${lookFirst.length === 0 ? `<div class="banner green" style="margin:0;">No stations match score ≥ 9 under current filters.</div>` : lookFirst.map((s) => `
+                    <div class="alert-card ${s.level.toLowerCase()}" data-st-id="${esc(s.station_id)}" style="padding:10px 12px;">
+                      <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
+                        <strong style="font-size:13px;">${esc(s.station_id)} · ${esc(s.short_name)}</strong>
+                        <span class="st-text ${s.level === "High" ? "st-red" : "st-amber"}">${s.score} (${esc(s.level)})</span>
+                      </div>
+                      <div class="subtle">${esc(s.city)}, ${esc(s.province)} · ${esc(s.signal_quality)} · ${fmtRs(s.weekly_spend || 0)}</div>
+                      ${s.top_reasons.slice(0, 1).map((r) => `<div class="muted" style="font-size:12px;margin-top:3px;">• ${esc(r.reason)} (+${r.points})</div>`).join("")}
+                    </div>
+                  `).join("")}
+                </div>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+      ` : ""}
+
+      ${f.viewMode === "grid" || f.viewMode === "map_split" ? `
+        <div class="card">
+          <div class="card-title">Filtered stations (${filtered.length}) · click any station for full score &amp; weekly report</div>
+          ${filtered.length === 0 ? `<div class="banner info">No stations match your active filters. Try clearing one or more filters above.</div>` : `
+            <div class="station-grid">
+              ${filtered.map((s) => `
+                <button type="button" class="st-tile ${s.level.toLowerCase()}" data-st-id="${esc(s.station_id)}">
+                  <div class="st-tile-top"><span>${esc(s.station_id)} · ${esc(s.province)}</span><span>${esc(s.level)}</span></div>
+                  <div class="st-tile-name">${esc(s.short_name)}</div>
+                  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:4px;">
+                    <div class="st-tile-score" style="margin:0;">${s.score}</div>
+                    <span class="subtle">${s.personnel_count} staff · ${s.signal_quality}</span>
+                  </div>
+                </button>`).join("")}
+            </div>
+          `}
+        </div>
+      ` : ""}
+
+      ${f.viewMode === "table" ? `
+        <div class="card">
+          <div class="card-title">Detailed weekly performance table (${filtered.length} stations)</div>
+          ${filtered.length === 0 ? `<div class="banner info">No stations match your active filters.</div>` : `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th class="hq-table-sort" data-sort="id_asc">Station</th>
+                    <th>City / Province</th>
+                    <th>Type / Signal</th>
+                    <th class="num hq-table-sort" data-sort="score_desc">Score ▾</th>
+                    <th class="num hq-table-sort" data-sort="personnel_desc">Staff</th>
+                    <th class="num hq-table-sort" data-sort="spend_desc">Week Spend</th>
+                    <th class="num hq-table-sort" data-sort="budget_desc">Budget Used</th>
+                    <th class="num hq-table-sort" data-sort="weak_desc">Weak Proofs</th>
+                    <th class="num">Shortages</th>
+                    <th class="num hq-table-sort" data-sort="meals_desc">Meals</th>
+                    <th>Report</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered.map((s) => `<tr class="${s.level === "High" ? "row-bad" : s.level === "Medium" ? "row-warn" : ""}" style="cursor:pointer;" data-st-id="${esc(s.station_id)}">
+                    <td><strong>${esc(s.station_id)}</strong><div class="subtle">${esc(s.short_name)}</div></td>
+                    <td>${esc(s.city)}<div class="subtle">${esc(s.province)}${s.is_coastal ? " · Coastal" : ""}</div></td>
+                    <td>${esc(s.station_type)}<div class="subtle" style="text-transform:capitalize;">${esc(s.signal_quality)} · ${s.distance_km} km</div></td>
+                    <td class="num"><span class="st-text ${s.level === "High" ? "st-red" : s.level === "Medium" ? "st-amber" : "st-green"}">${s.score} (${esc(s.level)})</span></td>
+                    <td class="num">${s.personnel_count}</td>
+                    <td class="num"><strong>${fmtRs(s.weekly_spend || 0)}</strong></td>
+                    <td class="num">${s.budget_used_pct || 0}%</td>
+                    <td class="num ${s.weak_proof_count ? "st-text st-amber" : ""}">${s.weak_proof_count || 0}</td>
+                    <td class="num ${s.shortage_count ? "st-text st-red" : ""}">${s.shortage_count ? `${s.shortage_count} (${s.max_shortage_pct}%)` : "0"}</td>
+                    <td class="num">${s.meals_logged || 0} <span class="subtle">(${s.meals_served || 0})</span></td>
+                    <td>${s.latest_report_status && s.latest_report_status !== "none" ? stationReportStatusBadge(s.latest_report_status) : `<span class="subtle">Missing</span>`}</td>
+                  </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
+      ` : ""}
+
+      <div class="banner info" style="margin-top:4px;">${esc(data.disclaimer)}</div>
+    `;
+
+    // Mount interactive Pakistan SVG map
+    const mapStage = document.getElementById("pk-map-stage");
+    if (mapStage && window.MMASMap) {
+      window.MMASMap.renderPakistanMap(mapStage, {
+        allStations,
+        visibleIds: visIds,
+        selectedId: f.selectedStationId,
+        highlightProvince: f.province,
+        colorBy: f.colorBy,
+        sizeBy: f.sizeBy,
+        labelMode: f.labelMode,
+        viewState: f.mapView,
+        onSelect: (sid) => {
+          f.selectedStationId = sid;
+          openStationDossier(sid, data.week_start);
+        },
+        onViewChange: (nextView, rerender) => {
+          f.mapView = nextView;
+          if (rerender) renderOverview();
+        },
+      });
+    }
+
+    // Wire filter controls
+    const searchEl = document.getElementById("hq-f-search");
+    if (searchEl) {
+      let timer = null;
+      searchEl.oninput = () => {
+        clearTimeout(timer);
+        f.search = searchEl.value.trim();
+        timer = setTimeout(() => {
+          const pos = searchEl.selectionStart;
+          renderOverview();
+          const ne = document.getElementById("hq-f-search");
+          if (ne) { ne.focus(); ne.setSelectionRange(pos, pos); }
+        }, 120);
+      };
+    }
+    const bindSelect = (id, key, onExtra) => {
+      const el = document.getElementById(id);
+      if (el) el.onchange = () => { f[key] = el.value; if (onExtra) onExtra(el.value); renderOverview(); };
+    };
+    bindSelect("hq-f-prov", "province", (val) => {
+      if (window.MMASMap) {
+        const presetMap = { KP: "kp_north", Punjab: "punjab", Sindh: "sindh", Balochistan: "balochistan" };
+        const pid = presetMap[val] || "all";
+        f.mapView = { ...window.MMASMap.getPresetViewBox(pid), preset: pid };
+      }
+    });
+    bindSelect("hq-f-type", "stationType");
+    bindSelect("hq-f-level", "level");
+    bindSelect("hq-f-signal", "signal");
+    bindSelect("hq-f-geo", "geography");
+    bindSelect("hq-f-rep", "reportStatus");
+    bindSelect("hq-f-sort", "sortBy");
+    bindSelect("pk-color-by", "colorBy");
+    bindSelect("pk-size-by", "sizeBy");
+    bindSelect("pk-label-mode", "labelMode");
+
+    const minScoreEl = document.getElementById("hq-f-minscore");
+    if (minScoreEl) {
+      minScoreEl.oninput = () => {
+        const lbl = document.getElementById("hq-f-minscore-val");
+        if (lbl) lbl.textContent = minScoreEl.value;
+      };
+      minScoreEl.onchange = () => { f.minScore = Number(minScoreEl.value || 0); renderOverview(); };
+    }
+
+    const resetBtn = document.getElementById("hq-f-reset");
+    if (resetBtn) resetBtn.onclick = () => {
+      Object.assign(f, {
+        search: "", province: "", stationType: "", level: "", signal: "",
+        geography: "", reportStatus: "", flagFilter: "", minScore: 0, sortBy: "score_desc",
+      });
+      if (window.MMASMap) f.mapView = { ...window.MMASMap.getPresetViewBox("all"), preset: "all" };
+      renderOverview();
+    };
+
+    const expBtn = document.getElementById("hq-export-csv");
+    if (expBtn) expBtn.onclick = () => {
+      hqExportCsv(filtered, data.week_start);
+      toast(`Exported ${filtered.length} station rows to CSV.`, "ok");
+    };
+
+    root.querySelectorAll("[data-vm]").forEach((b) => {
+      b.onclick = () => { f.viewMode = b.getAttribute("data-vm"); renderOverview(); };
+    });
+    root.querySelectorAll("[data-flag]").forEach((b) => {
+      b.onclick = () => {
+        const val = b.getAttribute("data-flag");
+        f.flagFilter = f.flagFilter === val ? "" : val;
+        renderOverview();
+      };
+    });
+    root.querySelectorAll("[data-kpi-lvl]").forEach((el) => {
+      el.onclick = () => {
+        const val = el.getAttribute("data-kpi-lvl");
+        f.level = f.level === val ? "" : val;
+        renderOverview();
+      };
+    });
+    root.querySelectorAll("[data-prov-pick]").forEach((el) => {
+      el.onclick = () => {
+        const val = el.getAttribute("data-prov-pick");
+        f.province = f.province === val ? "" : val;
+        if (window.MMASMap) {
+          const presetMap = { KP: "kp_north", Punjab: "punjab", Sindh: "sindh", Balochistan: "balochistan" };
+          const pid = presetMap[f.province] || "all";
+          f.mapView = { ...window.MMASMap.getPresetViewBox(pid), preset: pid };
+        }
+        renderOverview();
+      };
+    });
+    root.querySelectorAll("[data-pk-preset]").forEach((b) => {
+      b.onclick = () => {
+        const pid = b.getAttribute("data-pk-preset");
+        if (window.MMASMap) f.mapView = { ...window.MMASMap.getPresetViewBox(pid), preset: pid };
+        renderOverview();
+      };
+    });
+    root.querySelectorAll("[data-sort]").forEach((th) => {
+      th.onclick = () => { f.sortBy = th.getAttribute("data-sort"); renderOverview(); };
+    });
+
+    const zoomBy = (factor) => {
+      if (!window.MMASMap || !f.mapView) return;
+      const nw = Math.max(38, Math.min(window.MMASMap.MAP_W * 1.25, f.mapView.w * factor));
+      const nh = (nw / window.MMASMap.MAP_W) * window.MMASMap.MAP_H;
+      const cx = f.mapView.x + f.mapView.w / 2;
+      const cy = f.mapView.y + f.mapView.h / 2;
+      f.mapView = { x: cx - nw / 2, y: cy - nh / 2, w: nw, h: nh, preset: "custom" };
+      renderOverview();
+    };
+    const zi = document.getElementById("pk-zoom-in");
+    const zo = document.getElementById("pk-zoom-out");
+    const zr = document.getElementById("pk-zoom-reset");
+    if (zi) zi.onclick = () => zoomBy(0.72);
+    if (zo) zo.onclick = () => zoomBy(1.38);
+    if (zr) zr.onclick = () => {
+      if (window.MMASMap) f.mapView = { ...window.MMASMap.getPresetViewBox("all"), preset: "all" };
+      renderOverview();
+    };
+
+    root.querySelectorAll("[data-st-id]").forEach((el) => {
+      el.onclick = () => {
+        const sid = el.getAttribute("data-st-id");
+        f.selectedStationId = sid;
+        openStationDossier(sid, data.week_start);
+      };
+    });
+  }
+
+  renderOverview();
+}
+
+async function openStationDossier(sid, weekStart) {
   try {
-    const d = await api(`/api/hq/station/${encodeURIComponent(sid)}`);
+    const qs = weekStart ? `?week_start=${encodeURIComponent(weekStart)}` : "";
+    const d = await api(`/api/hq/station/${encodeURIComponent(sid)}${qs}`);
     const w = d.warning;
-    const html = `
-      <div class="banner ${w.level === "High" ? "red" : w.level === "Medium" ? "amber" : "green"}">
-        <strong>${esc(w.level)} priority — score ${w.score} / 100</strong><br>
-        A warning score is not proof of wrongdoing. It only helps HQ choose where to look first.
-      </div>
-      <div class="card-title">14 weighted checks</div>
-      <div class="table-wrap" style="margin-bottom:14px;">
-        <table><thead><tr><th>#</th><th>Check</th><th class="num">Weight</th><th class="num">Points</th><th>Plain-language reason</th></tr></thead>
-        <tbody>${w.checks.map((c) => `<tr class="${c.points >= 8 ? "row-bad" : c.points > 0 ? "row-warn" : ""}">
-          <td>${c.id}</td><td><strong>${esc(c.label)}</strong></td><td class="num muted">${c.weight}</td><td class="num"><strong>${c.points}</strong></td><td class="subtle">${esc(c.reason)}</td>
-        </tr>`).join("")}</tbody></table>
-      </div>
-      <div class="two-col">
-        <div>
-          <div class="card-title">Recent deliveries</div>
-          <div class="table-wrap"><table><thead><tr><th>Date</th><th>Item</th><th class="num">Short %</th></tr></thead>
-          <tbody>${d.deliveries.slice(0,5).map((x) => `<tr><td>${esc(x.date)}</td><td>${esc(x.item_name)}</td><td class="num ${x.is_shortage_flag ? "st-text st-red" : ""}">${x.shortage_pct}%</td></tr>`).join("")}</tbody></table></div>
+    const b = d.budget || {};
+    const st = d.station || {};
+    const stk = d.stock_summary || { low: 0, amber: 0, ok: 0, items: [] };
+    const fb = d.feedback || { count: 0, average: null, hidden: true, distribution: {} };
+    const rep = d.latest_report;
+    const isHq = state.user.role === "hq";
+
+    const renderTabContent = (tab) => {
+      if (tab === "weekly") {
+        return `
+          <div class="kpi-grid" style="margin-bottom:12px;">
+            <div class="kpi"><div class="kpi-label">Allocated budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">opening + released</div></div>
+            <div class="kpi amber"><div class="kpi-label">Total purchases</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.total_purchases || 0)}</div><div class="kpi-sub">${d.purchases.length} record(s)</div></div>
+            <div class="kpi ${(b.remaining_budget || 0) < 0 ? "red" : "green"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">stock val: ${fmtRs(b.current_stock_value || 0)}</div></div>
+            <div class="kpi teal"><div class="kpi-label">Attendance logged</div><div class="kpi-val" style="font-size:20px;">${d.attendance_days_logged || 0} / 7</div><div class="kpi-sub">week ${esc(d.week_start || "")}</div></div>
+          </div>
+
+          <div class="two-col" style="margin-bottom:12px;">
+            <div class="card" style="margin:0;">
+              <div class="card-title">Station report &amp; audit status</div>
+              ${rep ? `
+                <div class="banner ${rep.status === "approved" ? "green" : rep.status === "audit_flagged" ? "red" : "teal"}" style="margin:0;">
+                  <strong>#${rep.id} · ${esc(rep.title)}</strong><br>
+                  Status: <strong style="text-transform:capitalize;">${esc(rep.status.replace(/_/g, " "))}</strong> · Sent by ${esc(rep.submitted_by)}
+                  ${rep.review_note ? `<div class="subtle" style="margin-top:4px;">Note: ${esc(rep.review_note)}</div>` : ""}
+                </div>
+              ` : `<div class="banner amber" style="margin:0;">No weekly station report submitted yet for this station.</div>`}
+              <div style="margin-top:10px;font-size:13px;">
+                <strong>Open / overdue findings:</strong> ${d.findings.filter((x) => x.status === "open").length} open, ${d.findings.filter((x) => x.status === "overdue").length} overdue, ${d.findings.filter((x) => x.status === "closed").length} closed
+              </div>
+              <div style="margin-top:4px;font-size:13px;">
+                <strong>Stock health:</strong> <span class="st-text st-red">${stk.low} low</span> · <span class="st-text st-amber">${stk.amber} amber</span> · <span class="st-text st-green">${stk.ok} OK</span>
+              </div>
+            </div>
+            <div class="card" style="margin:0;">
+              <div class="card-title">Anonymous meal feedback</div>
+              <div class="banner info" style="margin-top:0;">${fb.hidden ? `${fb.count} ratings — average hidden below 5 threshold` : `Average <strong>${fb.average} / 5</strong> across ${fb.count} anonymous ratings`}</div>
+              <div class="subtle">Coords: <span class="mono">${Number(st.lat).toFixed(2)}°N, ${Number(st.lon).toFixed(2)}°E</span> · Elev: ${st.elevation_m || 0} m · Dec avg: ${st.avg_temp_dec || 18}°C / ${st.humidity_dec || 48}% humidity</div>
+              <div class="subtle" style="margin-top:3px;">Price index: ${st.price_index || 1.0}× · ${st.is_coastal ? "Coastal station" : "Inland station"} · ${st.local_staples || ""}</div>
+            </div>
+          </div>
+
+          <div class="card-title">Recent bulk ration deliveries</div>
+          ${d.deliveries.length === 0 ? `<div class="subtle" style="margin-bottom:10px;">No ration deliveries recorded yet.</div>` : `
+            <div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Date</th><th>Item</th><th class="num">Sent</th><th class="num">Weighed</th><th class="num">Short %</th><th>Checkers</th></tr></thead>
+            <tbody>${d.deliveries.map((x) => `<tr class="${x.is_shortage_flag ? "row-bad" : ""}"><td>${esc(x.date)}</td><td>${esc(x.item_name)}</td><td class="num">${x.qty_sent} ${esc(x.unit)}</td><td class="num">${x.qty_weighed}</td><td class="num ${x.is_shortage_flag ? "st-text st-red" : ""}">${x.shortage_pct}%</td><td class="subtle">${esc(x.checker_1)} + ${esc(x.checker_2)}</td></tr>`).join("")}</tbody></table></div>
+          `}
+        `;
+      }
+      if (tab === "expenses") {
+        return d.purchases.length === 0
+          ? `<div class="banner info">No purchases recorded for ${esc(st.id)}.</div>`
+          : `
+            <div class="table-wrap"><table>
+              <thead><tr><th>Date</th><th>Item / Shop</th><th class="num">Qty</th><th class="num">Price / Usual</th><th class="num">Total</th><th>Proof</th><th>Flags</th></tr></thead>
+              <tbody>${d.purchases.map((p) => {
+                const high = p.usual_price > 0 && Number(p.unit_price) > Number(p.usual_price) * 1.25;
+                return `<tr class="${p.weak_proof || high || p.is_repeated_flag ? "row-warn" : ""}">
+                  <td class="mono">${esc(p.date)}</td>
+                  <td><strong>${esc(p.item_name)}</strong><div class="subtle">${esc(p.supplier_name)}</div></td>
+                  <td class="num">${p.qty} ${esc(p.unit)}</td>
+                  <td class="num">${fmtRs(p.unit_price)}<div class="subtle">usual ${fmtRs(p.usual_price)}</div></td>
+                  <td class="num"><strong>${fmtRs(p.total_amount)}</strong></td>
+                  <td class="mono">${esc(p.voucher_no || p.bill_no || p.proof_type)}</td>
+                  <td>${p.weak_proof ? `<span class="st-text st-amber">Weak</span>` : `<span class="st-text st-green">✓ Bill</span>`}${high ? ` <span class="st-text st-red">High price</span>` : ""}${p.is_repeated_flag ? ` <span class="st-text st-red">Repeated</span>` : ""}</td>
+                </tr>`;
+              }).join("")}</tbody>
+            </table></div>
+          `;
+      }
+      if (tab === "meals_stock") {
+        const lowItems = (stk.items || []).filter((x) => x.status !== "ok");
+        return `
+          <div class="card-title">Recent meals logged (${d.meals.length})</div>
+          ${d.meals.length === 0 ? `<div class="subtle" style="margin-bottom:12px;">No meals logged yet for this week.</div>` : `
+            <div class="table-wrap" style="margin-bottom:14px;"><table>
+              <thead><tr><th>Date</th><th>Meal</th><th>Served menu</th><th class="num">Served / Present</th><th>Status</th></tr></thead>
+              <tbody>${d.meals.map((m) => `<tr class="${m.photo_reused_flag ? "row-bad" : m.served_as_planned ? "" : "row-warn"}">
+                <td class="mono">${esc(m.date)}</td>
+                <td style="text-transform:capitalize;"><strong>${esc(m.meal_type)}</strong></td>
+                <td>${esc(m.actual_menu)}${m.served_as_planned ? "" : `<div class="subtle">Planned: ${esc(m.planned_menu || "—")} · ${esc(m.deviation_reason || "Deviation")}</div>`}</td>
+                <td class="num">${m.people_served} / ${m.people_present}</td>
+                <td>${m.photo_reused_flag ? `<span class="st-text st-red">Reused photo</span>` : m.served_as_planned ? `<span class="st-text st-green">On plan</span>` : `<span class="st-text st-amber">Deviated</span>`}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          `}
+          <div class="card-title">Low / amber stock alerts (${lowItems.length})</div>
+          ${lowItems.length === 0 ? `<div class="banner green">All stock items have sufficient days of cover.</div>` : `
+            <div class="table-wrap"><table>
+              <thead><tr><th>Item</th><th class="num">Remaining</th><th class="num">Days cover</th><th>Status</th></tr></thead>
+              <tbody>${lowItems.map((x) => `<tr class="${x.status === "low" ? "row-bad" : "row-warn"}">
+                <td><strong>${esc(x.name)}</strong></td>
+                <td class="num">${x.remaining_qty} ${esc(x.unit)}</td>
+                <td class="num">${x.days_of_cover}d</td>
+                <td><span class="st-text ${x.status === "low" ? "st-red" : "st-amber"}">${esc(x.label)}</span></td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          `}
+        `;
+      }
+      // Default: 14-check warning score breakdown
+      return `
+        <div class="card-title">14 weighted checks (Total: ${w.score} / 100)</div>
+        <div class="table-wrap" style="margin-bottom:10px;">
+          <table><thead><tr><th>#</th><th>Check</th><th class="num">Weight</th><th class="num">Points</th><th>Plain-language reason</th></tr></thead>
+          <tbody>${w.checks.map((c) => `<tr class="${c.points >= 8 ? "row-bad" : c.points > 0 ? "row-warn" : ""}">
+            <td>${c.id}</td><td><strong>${esc(c.label)}</strong></td><td class="num muted">${c.weight}</td><td class="num"><strong>${c.points}</strong></td><td class="subtle">${esc(c.reason)}</td>
+          </tr>`).join("")}</tbody></table>
         </div>
-        <div>
-          <div class="card-title">Anonymous meal feedback</div>
-          <div class="banner info">${d.feedback.hidden ? `${d.feedback.count} ratings — hidden below 5 threshold` : `Average ${d.feedback.average} / 5 across ${d.feedback.count} anonymous ratings`}</div>
-        </div>
+      `;
+    };
+
+    const shellHtml = `
+      <div class="banner ${w.level === "High" ? "red" : w.level === "Medium" ? "amber" : "green"}" style="margin-top:0;">
+        <strong>${esc(w.level)} priority — score ${w.score} / 100</strong> · ${esc(st.city || "")}, ${esc(st.province || "")} · ${st.distance_km ?? 0} km · ${st.personnel_count || 0} personnel · ${esc(st.signal_quality || "")} signal<br>
+        <span class="subtle">A warning score is not proof of wrongdoing. It only helps HQ choose where to look first.</span>
+      </div>
+      <div class="modal-tabs" id="ds-tabs">
+        <button type="button" class="modal-tab-btn active" data-ds-tab="score">14-Check Score</button>
+        <button type="button" class="modal-tab-btn" data-ds-tab="weekly">Weekly Performance</button>
+        <button type="button" class="modal-tab-btn" data-ds-tab="expenses">Expenses &amp; Proofs (${d.purchases.length})</button>
+        <button type="button" class="modal-tab-btn" data-ds-tab="meals_stock">Meals &amp; Stock Alerts</button>
+      </div>
+      <div id="ds-tab-body">${renderTabContent("score")}</div>
+      <div class="btn-group" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+        <button type="button" class="btn btn-secondary btn-sm" id="ds-print-btn">Print weekly report</button>
+        ${rep ? `<button type="button" class="btn btn-primary btn-sm" id="ds-open-rep">Inspect submitted report #${rep.id}</button>` : ""}
+        ${isHq ? `<button type="button" class="btn btn-secondary btn-sm" id="ds-goto-audit">Schedule audit visit</button>` : ""}
       </div>
     `;
-    openModal(`${d.station.id} · ${d.station.name}`, `${d.station.city || ""}, ${d.station.province} · ${d.station.distance_km ?? 0} km · ${d.station.personnel_count} personnel · ${d.station.signal_quality} signal`, html);
+
+    openModal(`${st.id} · ${st.name}`, `${st.city || ""}, ${st.province || ""} · Week ${d.week_start} to ${d.week_end}`, shellHtml);
+    const box = document.querySelector(".modal-box");
+    if (box) box.classList.add("modal-wide");
+
+    document.querySelectorAll("[data-ds-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("[data-ds-tab]").forEach((x) => x.classList.remove("active"));
+        btn.classList.add("active");
+        const bEl = document.getElementById("ds-tab-body");
+        if (bEl) bEl.innerHTML = renderTabContent(btn.getAttribute("data-ds-tab"));
+      };
+    });
+    const pb = document.getElementById("ds-print-btn");
+    if (pb) pb.onclick = () => window.print();
+    const orBtn = document.getElementById("ds-open-rep");
+    if (orBtn && rep) orBtn.onclick = () => {
+      closeModal();
+      state.view = "station_report";
+      renderApp();
+    };
+    const auBtn = document.getElementById("ds-goto-audit");
+    if (auBtn) auBtn.onclick = () => {
+      closeModal();
+      state.view = "audit";
+      renderApp();
+    };
   } catch (err) { toast(err.message, "err"); }
 }
 
@@ -1986,3 +2824,359 @@ async function viewSync(root) {
     };
   });
 }
+
+// ============================================================
+// COMPLETE STATION REPORT & HQ APPROVAL / AUDIT WITH PROOFS
+// ============================================================
+function stationReportStatusBadge(status) {
+  if (status === "approved") return `<span class="st-text st-green">✓ Approved</span>`;
+  if (status === "audit_flagged") return `<span class="st-text st-red">✕ Audit flagged</span>`;
+  if (status === "returned") return `<span class="st-text st-amber">↩ Returned</span>`;
+  return `<span class="st-text st-amber">▲ Submitted</span>`;
+}
+
+function renderStationReportSnapshotHtml(summary, proofs) {
+  const b = summary.budget || {};
+  const expenses = summary.expenses || [];
+  const stocks = summary.stocks || [];
+  const meals = summary.meals || [];
+  const fb = summary.feedback || { total_count: 0, avg_rating: null, distribution: {}, by_meal: {} };
+  const proofList = proofs || summary.proofs || [];
+  const faceLabels = { "1": "Poor (1)", "2": "Not good (2)", "3": "OK (3)", "4": "Good (4)", "5": "Very good (5)" };
+
+  return `
+    <div class="kpi-grid" style="margin-bottom:14px;">
+      <div class="kpi"><div class="kpi-label">Total allocated budget</div><div class="kpi-val">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">opening + funds released</div></div>
+      <div class="kpi ${(b.total_purchases || 0) > (b.total_allocated || 0) ? "red" : "amber"}"><div class="kpi-label">Expenses (purchases)</div><div class="kpi-val">${fmtRs(summary.expenses_total || b.total_purchases || 0)}</div><div class="kpi-sub">${expenses.length} purchase record(s)</div></div>
+      <div class="kpi ${(b.remaining_budget || 0) < 0 ? "red" : "green"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">allocated minus spent</div></div>
+      <div class="kpi"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">meal usage cost: ${fmtRs(summary.meals_total_cost || b.meal_stock_cost || 0)}</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title">1. Expenses &amp; purchase proofs (${expenses.length})</div>
+      ${expenses.length === 0 ? `<div class="subtle">No purchases recorded for this week.</div>` : `
+        <div class="table-wrap"><table>
+          <thead><tr><th>Date</th><th>Item</th><th>Shop</th><th>Qty</th><th>Total</th><th>Proof / Ref</th><th>Flags</th></tr></thead>
+          <tbody>${expenses.map((p) => {
+            const highPrice = p.usual_price && Number(p.unit_price) > Number(p.usual_price) * 1.25;
+            const repeated = Boolean(p.is_repeated_flag);
+            return `<tr class="${p.weak_proof || highPrice || repeated ? "row-warn" : ""}">
+            <td class="mono">${esc(p.date)}</td>
+            <td><strong>${esc(p.item_name)}</strong></td>
+            <td>${esc(p.supplier_name)}</td>
+            <td>${esc(p.qty)} ${esc(p.unit)}</td>
+            <td><strong>${fmtRs(p.total_amount)}</strong></td>
+            <td><span class="mono">${esc(p.proof_ref || p.bill_no || p.voucher_no || "—")}</span><div class="subtle">${esc(p.proof_type)}</div></td>
+            <td>${p.weak_proof ? `<span class="st-text st-amber">Weak proof</span>` : `<span class="st-text st-green">✓ Bill</span>`}${highPrice ? ` <span class="st-text st-red">High price</span>` : ""}${repeated ? ` <span class="st-text st-red">Repeated</span>` : ""}</td>
+          </tr>`;
+          }).join("")}</tbody>
+        </table></div>
+      `}
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title">2. Stock ledger (${stocks.length} items)</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Item</th><th>Opening</th><th>Delivered</th><th>Purchased</th><th>Used (meals)</th><th>Waste</th><th>Remaining</th><th>Cover</th><th>Value</th></tr></thead>
+        <tbody>${stocks.map((s) => `<tr class="${s.status === "low" ? "row-bad" : s.status === "amber" ? "row-warn" : ""}">
+          <td><strong>${esc(s.name)}</strong></td>
+          <td>${s.opening_qty} ${esc(s.unit)}</td>
+          <td>${s.deliveries_qty}</td>
+          <td>${s.purchases_qty || 0}</td>
+          <td>${s.food_used_qty}</td>
+          <td>${s.waste_qty}</td>
+          <td><strong>${s.remaining_qty} ${esc(s.unit)}</strong></td>
+          <td><span class="st-text ${s.status === "low" ? "st-red" : s.status === "amber" ? "st-amber" : "st-green"}">${s.days_of_cover}d</span></td>
+          <td>${fmtRs(s.stock_value || 0)}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title">3. Logged meals &amp; stock deductions (${meals.length})</div>
+      ${meals.length === 0 ? `<div class="subtle">No meals logged for this week.</div>` : `
+        <div class="table-wrap"><table>
+          <thead><tr><th>Date</th><th>Meal</th><th>Planned vs actual</th><th>Served</th><th>Stock items used</th><th>Meal cost</th><th>Photo</th></tr></thead>
+          <tbody>${meals.map((m) => `<tr class="${m.photo_reused_flag ? "row-bad" : m.served_as_planned ? "" : "row-warn"}">
+            <td class="mono">${esc(m.date)}</td>
+            <td style="text-transform:capitalize;"><strong>${esc(m.meal_type)}</strong></td>
+            <td>${esc(m.actual_menu)}${m.served_as_planned ? "" : `<div class="subtle">Planned: ${esc(m.planned_menu || "—")} · ${esc(m.deviation_reason || "Deviation")}</div>`}</td>
+            <td><strong>${m.people_served}</strong></td>
+            <td>${(m.deductions || []).length > 0 ? (m.deductions || []).map((d) => `<div class="subtle">${esc(d.item_name)}: −${Number(d.qty_used).toFixed(2)} ${esc(d.unit)}</div>`).join("") : `<span class="subtle">${m.stock_items_used || 0} item(s)</span>`}</td>
+            <td><strong>${fmtRs(m.meal_stock_cost || 0)}</strong></td>
+            <td>${m.photo_reused_flag ? `<span class="st-text st-red">Reused flag</span>` : m.has_photo ? `<span class="st-text st-green">✓ Attached</span>` : `<span class="subtle">None</span>`}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>
+      `}
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title">4. Anonymous meal feedback (zero user identifiers)</div>
+      <div class="kpi-grid" style="margin-bottom:10px;">
+        <div class="kpi"><div class="kpi-label">Total anonymous ratings</div><div class="kpi-val">${fb.total_count}</div></div>
+        <div class="kpi"><div class="kpi-label">Overall average</div><div class="kpi-val">${fb.avg_rating !== null && fb.avg_rating !== undefined ? `${fb.avg_rating} / 5` : "Hidden"}</div><div class="kpi-sub">${fb.avg_rating !== null && fb.avg_rating !== undefined ? "privacy threshold met (5+)" : esc(fb.hidden_reason || "Needs at least 5 ratings")}</div></div>
+        ${["breakfast", "lunch", "dinner"].map((mt) => {
+          const info = (fb.by_meal || {})[mt] || { count: 0, avg: null };
+          return `<div class="kpi"><div class="kpi-label" style="text-transform:capitalize;">${mt}</div><div class="kpi-val">${info.count}</div><div class="kpi-sub">${info.avg !== null && info.avg !== undefined ? `avg ${info.avg}/5` : "avg hidden (<5)"}</div></div>`;
+        }).join("")}
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Rating</th><th>Count</th></tr></thead>
+        <tbody>${["5", "4", "3", "2", "1"].map((k) => `<tr><td>${faceLabels[k]}</td><td><strong>${(fb.distribution || {})[k] || 0}</strong></td></tr>`).join("")}</tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">5. Attached proofs bundle (${proofList.length})</div>
+      ${proofList.length === 0 ? `<div class="subtle">No proofs attached for this week.</div>` : `
+        <div class="table-wrap"><table>
+          <thead><tr><th>Type</th><th>Date</th><th>Description</th><th>Reference</th><th>Status</th></tr></thead>
+          <tbody>${proofList.map((pr) => `<tr class="${pr.weak_proof ? "row-warn" : ""}">
+            <td style="text-transform:capitalize;"><strong>${esc(String(pr.kind || "").replace(/_/g, " "))}</strong></td>
+            <td class="mono">${esc(pr.date || "—")}</td>
+            <td>${esc(pr.title)}${pr.second_checker ? `<div class="subtle">2nd checker: ${esc(pr.second_checker)}</div>` : ""}${pr.photo_data && String(pr.photo_data).startsWith("data:image/") ? `<div style="margin-top:6px;"><img src="${pr.photo_data}" alt="Proof attachment" style="max-width:220px;max-height:140px;border:1px solid var(--border);border-radius:6px;" /></div>` : pr.photo_data ? `<div class="subtle">Attached document (${esc(pr.reference || "file")})</div>` : ""}</td>
+            <td class="mono">${esc(pr.reference || "—")}</td>
+            <td>${pr.weak_proof ? `<span class="st-text st-amber">Needs HQ check</span>` : `<span class="st-text st-green">✓ Verified</span>`}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>
+      `}
+    </div>
+  `;
+}
+
+async function viewStationReport(root) {
+  const isSI = state.user.role === "station_in_charge";
+  const canReview = ["hq", "auditor"].includes(state.user.role);
+  const weekStart = "2026-12-21";
+
+  if (isSI) {
+    const tab = state.subTabs.station_report || "generate";
+    const sid = state.user.station_id || state.selectedStation || "S11";
+    const [preview, hist] = await Promise.all([
+      api(`/api/reports/station-preview?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(weekStart)}`),
+      api("/api/reports/station"),
+    ]);
+
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>Station report</h1>
+          <p>Complete weekly report of expenses, stocks, meals, and anonymous feedback with all proofs for HQ approval and audit.</p>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="sr-print-btn">Print report</button>
+        </div>
+      </div>
+      <div class="sub-tabs">
+        <button type="button" class="sub-tab ${tab === "generate" ? "active" : ""}" data-sr-tab="generate">Generate &amp; send report</button>
+        <button type="button" class="sub-tab ${tab === "history" ? "active" : ""}" data-sr-tab="history">Submitted reports (${(hist.reports || []).length})</button>
+      </div>
+      <div id="sr-body"></div>
+    `;
+    root.querySelectorAll("[data-sr-tab]").forEach((b) => {
+      b.onclick = () => { state.subTabs.station_report = b.getAttribute("data-sr-tab"); viewStationReport(root); };
+    });
+    document.getElementById("sr-print-btn").onclick = () => window.print();
+
+    const body = document.getElementById("sr-body");
+    if (tab === "generate") {
+      body.innerHTML = `
+        <div class="banner teal">Previewing <strong>${esc(preview.station.id)} · ${esc(preview.station.name)}</strong> for week <strong>${esc(preview.week_start)} to ${esc(preview.week_end)}</strong>. Submitting freezes a snapshot with ${(preview.proofs || []).length} proof record(s) and sends it directly to HQ for approval &amp; audit.</div>
+        ${renderStationReportSnapshotHtml(preview, preview.proofs)}
+        <div class="card" style="margin-top:14px;">
+          <div class="card-title">Send complete report to HQ for approval &amp; auditing</div>
+          <div class="form-grid" style="margin-bottom:10px;">
+            <div class="form-row" style="margin:0;">
+              <label for="sr-title">Report title</label>
+              <input id="sr-title" value="Weekly Station Report — ${esc(preview.station.id)} (${esc(preview.week_start)})" />
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label for="sr-proof-file">Optional extra proof file (image or PDF)</label>
+              <input id="sr-proof-file" type="file" accept="image/*,.pdf" />
+              ${state.reportProofName ? `<div class="subtle">Ready to attach: <strong>${esc(state.reportProofName)}</strong></div>` : ""}
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="sr-notes">Cover note for HQ / audit team</label>
+            <textarea id="sr-notes" rows="2" placeholder="Explain any weak proofs, deviations, shortages, or budget variance..."></textarea>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-primary" id="sr-submit-btn">Send complete report to HQ</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("sr-proof-file").onchange = (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) { state.reportProofName = ""; state.reportProofData = ""; return; }
+        if (file.size > 2_500_000) {
+          toast("File too large. Choose a file under 2.5 MB.", "err");
+          e.target.value = "";
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          state.reportProofName = file.name;
+          state.reportProofData = String(reader.result || "");
+          toast(`Attached ${file.name} to report.`, "ok");
+        };
+        reader.readAsDataURL(file);
+      };
+      document.getElementById("sr-submit-btn").onclick = async () => {
+        try {
+          const res = await api("/api/reports/station/submit", {
+            method: "POST",
+            body: {
+              station_id: preview.station.id,
+              week_start: preview.week_start,
+              title: document.getElementById("sr-title").value.trim(),
+              notes: document.getElementById("sr-notes").value.trim(),
+              extra_proof_name: state.reportProofName || "",
+              extra_proof_data: state.reportProofData || "",
+            },
+          });
+          state.reportProofName = "";
+          state.reportProofData = "";
+          toast(res.message, "ok");
+          state.subTabs.station_report = "history";
+          viewStationReport(root);
+        } catch (err) { toast(err.message, "err"); }
+      };
+    } else {
+      const rows = hist.reports || [];
+      body.innerHTML = `
+        <div class="card">
+          <div class="card-title">Reports submitted by ${esc(sid)}</div>
+          ${rows.length === 0 ? `<div class="subtle">No reports submitted yet. Use "Generate &amp; send report" to submit this week's complete package to HQ.</div>` : `
+            <div class="table-wrap"><table>
+              <thead><tr><th>Report</th><th>Week</th><th>Expenses</th><th>Remaining</th><th>Meals / Feedback</th><th>Proofs</th><th>Status</th><th>HQ note</th><th>Action</th></tr></thead>
+              <tbody>${rows.map((r) => `<tr>
+                <td><strong>#${r.id} · ${esc(r.title)}</strong><div class="subtle">Sent ${esc((r.submitted_at || "").slice(0, 16).replace("T", " "))}</div></td>
+                <td class="mono">${esc(r.week_start)}</td>
+                <td>${fmtRs(r.expenses_total || 0)}</td>
+                <td>${fmtRs(r.remaining_budget || 0)}</td>
+                <td>${r.meals_count || 0} meals / ${r.feedback_count || 0} ratings</td>
+                <td>${r.proof_count || 0}${r.weak_proof_count ? ` <span class="st-text st-amber">(${r.weak_proof_count} weak)</span>` : ""}</td>
+                <td>${stationReportStatusBadge(r.status)}</td>
+                <td class="subtle">${esc(r.review_note || "—")}</td>
+                <td><button type="button" class="btn btn-secondary btn-sm" data-sr-view="${r.id}">View snapshot</button></td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          `}
+        </div>
+      `;
+      body.querySelectorAll("[data-sr-view]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const detail = await api(`/api/reports/station/${b.getAttribute("data-sr-view")}`);
+            const rep = detail.report;
+            openModal(`Report #${rep.id} — ${rep.station_id}`, `${rep.week_start} to ${rep.week_end} · ${rep.status.replace(/_/g, " ")}`, `
+              <div class="banner ${rep.status === "approved" ? "green" : rep.status === "audit_flagged" ? "red" : "teal"}">
+                <strong>${esc(rep.title)}</strong> · ${esc(rep.week_start)} to ${esc(rep.week_end)} · Status: <strong>${esc(rep.status.replace(/_/g, " "))}</strong>
+                ${rep.review_note ? `<div class="subtle" style="margin-top:4px;">Review note (${esc(rep.reviewed_by || "HQ")}): ${esc(rep.review_note)}</div>` : ""}
+              </div>
+              ${rep.notes ? `<div class="card" style="margin-bottom:12px;"><div class="card-title">Station cover note</div><div>${esc(rep.notes)}</div></div>` : ""}
+              ${renderStationReportSnapshotHtml(rep.summary || {}, rep.proofs || [])}
+            `);
+          } catch (err) { toast(err.message, "err"); }
+        };
+      });
+    }
+    return;
+  }
+
+  // HQ / Auditor / Accounts view of submitted station reports
+  const filterStatus = state.subTabs.station_report_filter || "";
+  const data = await api(`/api/reports/station${filterStatus ? `?status=${encodeURIComponent(filterStatus)}` : ""}`);
+  const counts = data.counts || { submitted: 0, approved: 0, returned: 0, audit_flagged: 0 };
+  const rows = data.reports || [];
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1>Station reports</h1>
+        <p>Inspect complete weekly station packages (expenses, stock ledger, meals, anonymous feedback, and proofs). Only HQ Officer (DC) can give final approval.</p>
+      </div>
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi amber"><div class="kpi-label">Waiting review</div><div class="kpi-val">${counts.submitted}</div></div>
+      <div class="kpi green"><div class="kpi-label">Approved</div><div class="kpi-val">${counts.approved}</div></div>
+      <div class="kpi red"><div class="kpi-label">Audit flagged</div><div class="kpi-val">${counts.audit_flagged}</div></div>
+      <div class="kpi"><div class="kpi-label">Returned</div><div class="kpi-val">${counts.returned}</div></div>
+    </div>
+    <div class="sub-tabs">
+      ${[["", "All"], ["submitted", "Submitted"], ["approved", "Approved"], ["audit_flagged", "Audit flagged"], ["returned", "Returned"]].map(([val, lbl]) => `
+        <button type="button" class="sub-tab ${filterStatus === val ? "active" : ""}" data-sr-filter="${val}">${lbl}</button>
+      `).join("")}
+    </div>
+    <div class="card">
+      ${rows.length === 0 ? `<div class="subtle">No station reports match this filter yet. Station in-charge (SI) sends reports from their Station report screen.</div>` : `
+        <div class="table-wrap"><table>
+          <thead><tr><th>Report</th><th>Station</th><th>Week</th><th>Expenses / Rem.</th><th>Meals / Feedback</th><th>Proofs</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>${rows.map((r) => `<tr>
+            <td><strong>#${r.id} · ${esc(r.title)}</strong><div class="subtle">By ${esc(r.submitted_by)}</div></td>
+            <td><strong>${esc(r.station_id)}</strong><div class="subtle">${esc(r.station_name)}</div></td>
+            <td class="mono">${esc(r.week_start)}</td>
+            <td>${fmtRs(r.expenses_total || 0)}<div class="subtle">Rem: ${fmtRs(r.remaining_budget || 0)}</div></td>
+            <td>${r.meals_count || 0} meals / ${r.feedback_count || 0} ratings</td>
+            <td>${r.proof_count || 0}${r.weak_proof_count ? ` <span class="st-text st-amber">(${r.weak_proof_count} weak)</span>` : ""}</td>
+            <td>${stationReportStatusBadge(r.status)}</td>
+            <td><button type="button" class="btn btn-primary btn-sm" data-sr-inspect="${r.id}">${canReview ? "Inspect &amp; review" : "View"}</button></td>
+          </tr>`).join("")}</tbody>
+        </table></div>
+      `}
+    </div>
+  `;
+  root.querySelectorAll("[data-sr-filter]").forEach((b) => {
+    b.onclick = () => { state.subTabs.station_report_filter = b.getAttribute("data-sr-filter"); viewStationReport(root); };
+  });
+  root.querySelectorAll("[data-sr-inspect]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        const detail = await api(`/api/reports/station/${b.getAttribute("data-sr-inspect")}`);
+        const rep = detail.report;
+        const canApprove = state.user.role === "hq";
+        openModal(`Inspect report #${rep.id} — ${rep.station_id}`, `${rep.station_name} · ${rep.week_start} to ${rep.week_end}`, `
+          <div class="banner ${rep.status === "approved" ? "green" : rep.status === "audit_flagged" ? "red" : "teal"}">
+            <strong>${esc(rep.station_name)}</strong> · Week ${esc(rep.week_start)} to ${esc(rep.week_end)} · Submitted by ${esc(rep.submitted_by)}
+            ${rep.review_note ? `<div class="subtle" style="margin-top:4px;">Current review note (${esc(rep.reviewed_by || "HQ")}): ${esc(rep.review_note)}</div>` : ""}
+          </div>
+          ${rep.notes ? `<div class="card" style="margin-bottom:12px;"><div class="card-title">Station cover note</div><div>${esc(rep.notes)}</div></div>` : ""}
+          ${renderStationReportSnapshotHtml(rep.summary || {}, rep.proofs || [])}
+          ${canReview ? `
+            <div class="card" style="margin-top:14px;">
+              <div class="card-title">HQ / Audit decision</div>
+              <div class="form-row">
+                <label for="sr-rev-note">Review note (required if returning or flagging for audit)</label>
+                <textarea id="sr-rev-note" rows="2" placeholder="Record audit observations or approval remarks...">${esc(rep.review_note || "")}</textarea>
+              </div>
+              <div class="btn-group">
+                ${canApprove ? `<button type="button" class="btn btn-primary" id="sr-act-approve">Approve report</button>` : `<span class="subtle">Final approval requires HQ Officer (DC).</span>`}
+                <button type="button" class="btn btn-secondary" id="sr-act-return">Return for correction</button>
+                <button type="button" class="btn btn-danger" id="sr-act-flag">Flag for audit</button>
+              </div>
+            </div>
+          ` : ""}
+        `);
+        if (canReview) {
+          const submitReview = async (status) => {
+            try {
+              const note = (document.getElementById("sr-rev-note") || {}).value || "";
+              const res = await api(`/api/reports/station/${rep.id}/review`, {
+                method: "POST",
+                body: { status, review_note: note.trim() },
+              });
+              toast(res.message, status === "approved" ? "ok" : "warn");
+              closeModal();
+              viewStationReport(root);
+            } catch (err) { toast(err.message, "err"); }
+          };
+          const ab = document.getElementById("sr-act-approve");
+          if (ab) ab.onclick = () => submitReview("approved");
+          document.getElementById("sr-act-return").onclick = () => submitReview("returned");
+          document.getElementById("sr-act-flag").onclick = () => submitReview("audit_flagged");
+        }
+      } catch (err) { toast(err.message, "err"); }
+    };
+  });
+}
+
