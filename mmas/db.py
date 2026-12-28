@@ -389,21 +389,31 @@ def _seed(conn: sqlite3.Connection) -> None:
                     des = "Sepoy"
                 conn.execute("INSERT INTO personnel VALUES (?,?,?,?,?)", (f"{s['id']}-P{i:02d}", s["id"], f"{first_names[(i*2+si)%len(first_names)]} {last_names[(i+si*3)%len(last_names)]}", des, 1 if i <= 3 else 0))
 
-    # Baseline stock (current week opening balance; S11 oil LOW & lentils AMBER for low-stock demo)
+    # Baseline stock (current week opening balance; generous enough for 1 week of meals,
+    # while intentionally low on demo alert items so low-stock warnings appear cleanly)
     for si, s in enumerate(STATIONS_DATA):
         hc = s["personnel_count"]
         for f in FOOD_ITEMS:
-            days = 7.0 + (si % 3)
+            days = 11.0 + (si % 3)
             qty = round(hc * f["daily_norm_per_person"] * days, 1)
             if s["id"] == "S11":
-                overrides = {"flour": 280.0, "rice": 120.0, "lentils": 10.5, "oil": 3.2, "sugar": 75.0, "tea": 8.0, "chicken": 32.0, "beef": 24.0, "mutton": 14.0, "vegetables": 48.0, "potatoes": 35.0, "onions": 30.0, "milk": 42.0, "yogurt": 20.0, "chana": 22.0, "eggs": 28.0, "spices": 6.0}
+                overrides = {
+                    "flour": 280.0, "rice": 120.0, "lentils": 11.5, "oil": 3.8, "sugar": 75.0,
+                    "tea": 12.0, "chicken": 36.0, "beef": 28.0, "mutton": 18.0, "vegetables": 55.0,
+                    "potatoes": 42.0, "onions": 34.0, "milk": 50.0, "yogurt": 24.0, "chana": 26.0,
+                    "eggs": 32.0, "spices": 8.0,
+                }
                 if f["id"] in overrides:
                     qty = overrides[f["id"]]
             elif s["id"] == "S19" and f["id"] == "flour":
-                qty = round(hc * f["daily_norm_per_person"] * 1.6, 1)
+                qty = round(hc * f["daily_norm_per_person"] * 1.8, 1)
+            elif s["id"] == "S26" and f["id"] == "oil":
+                qty = round(hc * f["daily_norm_per_person"] * 1.5, 1)
+            elif s["id"] == "S10" and f["id"] == "rice":
+                qty = round(hc * f["daily_norm_per_person"] * 2.8, 1)
             conn.execute("INSERT INTO stock_baseline VALUES (?,?,?)", (s["id"], f["id"], qty))
 
-    # Suppliers (kept clean as reference data needed for purchases)
+    # Suppliers (2 approved per station + 3 pending HQ approval)
     shop_ids: dict[str, list[int]] = {}
     for si, s in enumerate(STATIONS_DATA):
         ids = []
@@ -417,16 +427,18 @@ def _seed(conn: sqlite3.Connection) -> None:
             (f"{s['id']}-SUP-02", s["id"], "Awan Traders 2" if s["id"] == "S11" else f"Al-Madina Mart {s['short_name']}", f"0312 {7654300+si*11}", "approved", "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", "2026-12-21T08:30:00Z", "DC Rashid Anwar", "2026-12-21T09:30:00Z"),
         )
         ids.append(c2.lastrowid)
-        if s["id"] == "S11":
+        if s["id"] in ("S11", "S19", "S26"):
+            pend_name = {"S11": "Gul Traders 5", "S19": "Indus Wholesale Depot", "S26": "Coastal Foods Mart"}[s["id"]]
+            pend_phone = {"S11": "0333 5551234", "S19": "0301 8844221", "S26": "0321 7744990"}[s["id"]]
             c3 = conn.execute(
                 "INSERT INTO suppliers (code, station_id, name, phone, status, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
-                ("S11-SUP-03", "S11", "Gul Traders 5", "0333 5551234", "pending", "SI Kashif Mehmood", "2026-12-23T09:30:00Z"),
+                (f"{s['id']}-SUP-03", s["id"], pend_name, pend_phone, "pending", "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", "2026-12-23T09:30:00Z"),
             )
             ids.append(c3.lastrowid)
         shop_ids[s["id"]] = ids
 
-    # Strictly 1 week of operational data (2026-12-21 to 2026-12-27)
-    for d_off in range(-6, 0):  # Mon Dec 21 .. Sat Dec 26 (Sun Dec 27 open for live entry)
+    # Strictly 1 week of attendance data (Mon 2026-12-21 .. Sat 2026-12-26; Sun Dec 27 open for live entry)
+    for d_off in range(-6, 0):
         dt_str = add_days("2026-12-27", d_off)
         for si, s in enumerate(STATIONS_DATA):
             people = conn.execute("SELECT id FROM personnel WHERE station_id = ?", (s["id"],)).fetchall()
@@ -445,42 +457,152 @@ def _seed(conn: sqlite3.Connection) -> None:
                 )
             conn.execute("INSERT INTO attendance_locks VALUES (?,?,?,?,?,1)", (s["id"], dt_str, "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", f"DEV-{s['id']}-01", f"{dt_str}T08:05:00Z"))
 
+    # Attendance corrections (pending, approved, rejected)
     conn.execute(
-        "INSERT INTO attendance_corrections (station_id, date, person_id, person_name, old_status, new_status, approval_no, reason, requested_by, requested_at, status) VALUES ('S11','2026-12-26','S11-P02','Zeeshan Akram','Present','On leave','APR-7781','On approved leave - marked in error','SI Kashif Mehmood','2026-12-26T16:20:00Z','pending')"
+        "INSERT INTO attendance_corrections (station_id, date, person_id, person_name, old_status, new_status, approval_no, reason, requested_by, requested_at, status) "
+        "VALUES ('S11','2026-12-26','S11-P02','Zeeshan Akram','Present','On leave','APR-7781','On approved leave - marked in error','SI Kashif Mehmood','2026-12-26T16:20:00Z','pending')"
+    )
+    conn.execute(
+        "INSERT INTO attendance_corrections (station_id, date, person_id, person_name, old_status, new_status, approval_no, reason, requested_by, requested_at, status, checked_by, checked_at, checker_note) "
+        "VALUES ('S06','2026-12-24','S06-P03','Faisal Qureshi','Absent','Temporary duty','TD-3302','Sent to HQ inspection duty','SI Multan','2026-12-24T13:10:00Z','approved','MIS Officer Sana Tariq','2026-12-24T15:00:00Z','Movement order verified')"
+    )
+    conn.execute(
+        "INSERT INTO attendance_corrections (station_id, date, person_id, person_name, old_status, new_status, approval_no, reason, requested_by, requested_at, status, checked_by, checked_at, checker_note) "
+        "VALUES ('S19','2026-12-25','S19-P02','Naveed Soomro','Present','On leave','APR-9114','Paper slip submitted late','SI Sukkur Barrage','2026-12-25T17:40:00Z','rejected','MIS Officer Hamza Awan','2026-12-26T09:15:00Z','Approval signature missing')"
     )
 
-    # 1 week of fund releases (week 2026-12-21 only — no prior week history)
+    # 1 week of fund releases (week 2026-12-21 only: 28 approved, 3 waiting for Account Officer)
+    station_map = {s["id"]: s for s in STATIONS_DATA}
+    waiting_funds = {"S09", "S16", "S24"}
     for si, s in enumerate(STATIONS_DATA):
+        if s["id"] in waiting_funds:
+            continue
         pd = s["personnel_count"] * 6
         amt = pd * DAILY_MESS_RATE
-        if s["id"] == "S11" or si % 2 == 1:
-            conn.execute(
-                "INSERT INTO fund_releases (station_id, week_start, person_days, excluded_days, daily_rate, suggested_amount, released_amount, approved_by, approved_at, balance_carried_in, balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (s["id"], "2026-12-21", pd, 6, DAILY_MESS_RATE, amt, amt, "Account Officer Salman Qureshi", "2026-12-21T10:15:00Z", 14500, 14500),
-            )
-
-    # 1 week of purchases (2026-12-21..2026-12-27)
-    for si, s in enumerate(STATIONS_DATA):
-        shops = shop_ids[s["id"]]
-        s1, s2 = shops[0], (shops[1] if len(shops) > 1 else shops[0])
-        pi = s["price_index"]
+        carried = 14500 if s["id"] == "S11" else 11000 + si * 400
         conn.execute(
-            "INSERT INTO purchases (station_id,date,item_id,supplier_id,qty,unit_price,usual_price,total_amount,proof_type,bill_no,weak_proof,is_repeated_flag,entered_by,device_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,0,0,?,?,?)",
-            (s["id"], "2026-12-23", "chicken", s1, 12, round(612 * pi), round(620 * pi), round(12 * 612 * pi), "printed", f"R-{4400+si}", "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", f"DEV-{s['id']}-01", "2026-12-23T11:20:00Z"),
+            "INSERT INTO fund_releases (station_id, week_start, person_days, excluded_days, daily_rate, suggested_amount, released_amount, approved_by, approved_at, balance_carried_in, balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (s["id"], "2026-12-21", pd, 6, DAILY_MESS_RATE, amt, amt, "Account Officer Salman Qureshi", "2026-12-21T10:15:00Z", carried, carried),
         )
-        if s["id"] == "S11":
-            conn.execute(
-                "INSERT INTO purchases (station_id,date,item_id,supplier_id,qty,unit_price,usual_price,total_amount,proof_type,bill_no,weak_proof,is_repeated_flag,entered_by,device_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,0,0,?,?,?)",
-                ("S11", "2026-12-24", "vegetables", s2, 18, 135, 135, 2430, "handwritten", "HW-1210", "SI Kashif Mehmood", "DEV-S11-01", "2026-12-24T10:15:00Z"),
-            )
 
-    # 1 week of ration deliveries (clean S11 delivery on Dec 22)
-    conn.execute(
-        "INSERT INTO ration_deliveries (station_id,date,item_id,qty_sent,qty_weighed,shortage_qty,shortage_pct,is_shortage_flag,checker_1,checker_2,entered_by,device_id,created_at) VALUES ('S11','2026-12-22','flour',100,99.6,0.4,0.4,0,'SI Imran Raza (S11-P05)','MIS Officer Hamza Awan (S11-P06)','SI Kashif Mehmood','DEV-S11-01','2026-12-22T11:00:00Z')"
-    )
+    # Risk profiles for realistic High / Medium / Low warning distribution across all 4 provinces
+    high_stations = {"S19", "S25", "S10", "S13", "S26", "S23"}
+    med_stations = {"S02", "S04", "S07", "S08", "S09", "S16", "S22", "S24"}
 
-    # Approved HQ weekly menu for S11 (week 2026-12-21, meat every day, desi breakfasts with milk tea)
-    s11_plan = {
+    def add_purchase(
+        sid: str, dt_str: str, item_id: str, sup_id: int, qty: float, unit_p: float, usual_p: float,
+        proof_type: str, bill_no: str | None, weak_proof: int, repeated: int,
+        no_bill_reason: str | None = None, second_checker: str | None = None, voucher_no: str | None = None,
+        tm: str = "11:20:00Z",
+    ) -> None:
+        st_name = "SI Kashif Mehmood" if sid == "S11" else f"SI {station_map[sid]['short_name']}"
+        conn.execute(
+            "INSERT INTO purchases (station_id,date,item_id,supplier_id,qty,unit_price,usual_price,total_amount,proof_type,bill_no,voucher_no,weak_proof,no_bill_reason,second_checker,is_repeated_flag,entered_by,device_id,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, dt_str, item_id, sup_id, qty, round(unit_p, 2), round(usual_p, 2), round(qty * unit_p, 2), proof_type, bill_no, voucher_no, weak_proof, no_bill_reason, second_checker, repeated, st_name, f"DEV-{sid}-01", f"{dt_str}T{tm}"),
+        )
+
+    # 1 week of purchases (2026-12-21 .. 2026-12-27) covering printed, handwritten, no-bill, overpriced & repeated bills
+    for si, s in enumerate(STATIONS_DATA):
+        sid = s["id"]
+        shops = shop_ids[sid]
+        s1, s2 = shops[0], shops[1]
+        pi = s["price_index"]
+        hc = s["personnel_count"]
+        q_chk = max(8.0, round(hc * 0.35, 1))
+        q_veg = max(12.0, round(hc * 0.45, 1))
+
+        if sid == "S11":
+            add_purchase("S11", "2026-12-23", "chicken", s1, 14, 612, 620, "printed", "R-4410", 0, 0, tm="11:20:00Z")
+            add_purchase("S11", "2026-12-24", "vegetables", s2, 18, 135, 135, "handwritten", "HW-1210", 0, 0, tm="10:15:00Z")
+            add_purchase("S11", "2026-12-26", "milk", s1, 15, 208, 210, "printed", "R-4488", 0, 0, tm="08:50:00Z")
+        elif sid == "S19":  # HIGH: overpriced + no-bill vouchers + repeated bill
+            add_purchase(sid, "2026-12-22", "chicken", s1, 22, round(820 * pi), round(620 * pi), "no_bill", None, 1, 0, "Remote vendor had no receipt book", "MIS Officer S19", "VCH-S19-01", "10:10:00Z")
+            add_purchase(sid, "2026-12-23", "oil", s1, 18, round(730 * pi), round(540 * pi), "printed", "R-1901", 0, 1, tm="11:05:00Z")
+            add_purchase(sid, "2026-12-24", "oil", s1, 18, round(730 * pi), round(540 * pi), "printed", "R-1902", 0, 1, tm="11:40:00Z")
+            add_purchase(sid, "2026-12-25", "vegetables", s1, 26, round(185 * pi), round(135 * pi), "no_bill", None, 1, 0, "Roadside mandi purchase", "Account Officer S19", "VCH-S19-02", "09:45:00Z")
+        elif sid == "S25":  # HIGH: single-shop concentration + repeated bills + overpriced >25% + weak proofs
+            add_purchase(sid, "2026-12-22", "chicken", s1, 24, round(845 * pi), round(620 * pi), "printed", "R-2501", 0, 1, tm="10:30:00Z")
+            add_purchase(sid, "2026-12-23", "chicken", s1, 24, round(845 * pi), round(620 * pi), "printed", "R-2502", 0, 1, tm="10:45:00Z")
+            add_purchase(sid, "2026-12-24", "beef", s1, 18, round(1490 * pi), round(1120 * pi), "handwritten", "HW-2503", 0, 0, tm="12:10:00Z")
+            add_purchase(sid, "2026-12-26", "vegetables", s1, 28, round(195 * pi), round(135 * pi), "no_bill", None, 1, 0, "Motorway stall no bill", "MIS Officer S25", "VCH-S25-01", "11:20:00Z")
+        elif sid == "S10":  # HIGH: overpriced >25% + repeated bill + single shop
+            add_purchase(sid, "2026-12-22", "chicken", s1, 20, round(830 * pi), round(620 * pi), "printed", "R-1001", 0, 0, tm="11:15:00Z")
+            add_purchase(sid, "2026-12-23", "rice", s1, 35, round(410 * pi), round(300 * pi), "handwritten", "HW-1004", 0, 1, tm="12:00:00Z")
+            add_purchase(sid, "2026-12-24", "rice", s1, 35, round(410 * pi), round(300 * pi), "handwritten", "HW-1005", 0, 1, tm="12:25:00Z")
+            add_purchase(sid, "2026-12-26", "mutton", s1, 10, round(2480 * pi), round(1850 * pi), "printed", "R-1009", 0, 0, tm="10:05:00Z")
+        elif sid == "S13":  # HIGH: repeated bill + overpriced + weak proof
+            add_purchase(sid, "2026-12-22", "chicken", s1, 14, round(815 * pi), round(620 * pi), "printed", "R-1301", 0, 1, tm="10:40:00Z")
+            add_purchase(sid, "2026-12-23", "chicken", s1, 14, round(815 * pi), round(620 * pi), "printed", "R-1302", 0, 1, tm="11:10:00Z")
+            add_purchase(sid, "2026-12-25", "potatoes", s2, 22, round(135 * pi), round(95 * pi), "no_bill", None, 1, 0, "Local village market", "Sepoy S13", "VCH-S13-01", "09:55:00Z")
+        elif sid == "S26":  # HIGH: high no-bill share + overpriced >25% + single shop
+            add_purchase(sid, "2026-12-22", "chicken", s1, 18, round(835 * pi), round(620 * pi), "no_bill", None, 1, 0, "Market power outage, no bill", "MIS Officer S26", "VCH-S26-01", "10:20:00Z")
+            add_purchase(sid, "2026-12-24", "oil", s1, 15, round(725 * pi), round(540 * pi), "no_bill", None, 1, 0, "Vendor out of printed books", "Account Officer S26", "VCH-S26-02", "11:00:00Z")
+            add_purchase(sid, "2026-12-25", "vegetables", s1, 20, round(190 * pi), round(135 * pi), "handwritten", "HW-2603", 0, 0, tm="12:15:00Z")
+        elif sid == "S23":  # HIGH: repeated bill + overpriced + single shop
+            add_purchase(sid, "2026-12-22", "beef", s1, 15, round(1480 * pi), round(1120 * pi), "printed", "R-2301", 0, 1, tm="09:40:00Z")
+            add_purchase(sid, "2026-12-23", "beef", s1, 15, round(1480 * pi), round(1120 * pi), "printed", "R-2302", 0, 1, tm="10:15:00Z")
+            add_purchase(sid, "2026-12-25", "oil", s1, 12, round(710 * pi), round(540 * pi), "no_bill", None, 1, 0, "Emergency bridge purchase", "MIS Officer S23", "VCH-S23-01", "13:00:00Z")
+        elif sid in med_stations:  # MEDIUM: targeted 1-2 flags per station
+            over_mult = 1.32 if sid in ("S08", "S09", "S24", "S02") else 1.04
+            add_purchase(sid, "2026-12-22", "chicken", s1, q_chk, round(620 * pi * over_mult), round(620 * pi), "printed", f"R-{4100+si}", 0, 0, tm="10:30:00Z")
+            if sid in ("S04", "S07", "S16", "S22"):
+                add_purchase(sid, "2026-12-24", "vegetables", s1, q_veg, round(138 * pi), round(135 * pi), "no_bill", None, 1, 0, "Local shop had no receipt pad", f"MIS Officer {sid}", f"VCH-{sid}-01", "11:20:00Z")
+            else:
+                add_purchase(sid, "2026-12-24", "vegetables", s1, q_veg, round(138 * pi), round(135 * pi), "handwritten", f"HW-{5100+si}", 0, 0, tm="11:20:00Z")
+            add_purchase(sid, "2026-12-26", "milk", s1 if sid in ("S09", "S24") else s2, 16, round(210 * pi), round(210 * pi), "printed", f"R-{4200+si}", 0, 0, tm="08:40:00Z")
+        else:  # LOW / Healthy
+            add_purchase(sid, "2026-12-23", "chicken", s1, q_chk, round(612 * pi), round(620 * pi), "printed", f"R-{4400+si}", 0, 0, tm="11:20:00Z")
+            add_purchase(sid, "2026-12-25", "vegetables", s2, q_veg, round(134 * pi), round(135 * pi), "handwritten", f"HW-{4600+si}", 0, 0, tm="10:15:00Z")
+
+    # Bulk ration deliveries (clean + flagged >1% shortages across week)
+    deliveries_seed = [
+        ("S11", "2026-12-22", "flour", 100.0, 99.6, "SI Imran Raza (S11-P05)", "MIS Officer Hamza Awan (S11-P06)"),
+        ("S01", "2026-12-22", "rice", 60.0, 59.8, "SI S01", "MIS Officer S01"),
+        ("S03", "2026-12-23", "flour", 80.0, 79.7, "SI S03", "Account Officer S03"),
+        ("S06", "2026-12-22", "flour", 180.0, 179.4, "SI S06", "MIS Officer S06"),
+        ("S08", "2026-12-23", "flour", 100.0, 96.8, "SI S08", "MIS Officer S08"),     # 3.2% short
+        ("S10", "2026-12-22", "flour", 120.0, 114.2, "SI S10", "MIS Officer S10"),    # 4.8% short
+        ("S12", "2026-12-24", "sugar", 40.0, 39.8, "SI S12", "Account Officer S12"),
+        ("S13", "2026-12-23", "rice", 60.0, 59.7, "SI S13", "MIS Officer S13"),
+        ("S16", "2026-12-24", "oil", 50.0, 48.5, "SI S16", "Account Officer S16"),      # 3.0% short
+        ("S18", "2026-12-22", "flour", 90.0, 89.9, "SI S18", "MIS Officer S18"),
+        ("S19", "2026-12-22", "flour", 150.0, 138.9, "SI S19", "MIS Officer S19"),    # 7.4% short (HIGH)
+        ("S22", "2026-12-23", "lentils", 45.0, 43.7, "SI S22", "Account Officer S22"),  # 2.9% short
+        ("S23", "2026-12-24", "rice", 80.0, 77.6, "SI S23", "MIS Officer S23"),       # 3.0% short
+        ("S25", "2026-12-23", "flour", 140.0, 134.1, "SI S25", "MIS Officer S25"),    # 4.2% short
+        ("S26", "2026-12-22", "oil", 60.0, 56.3, "SI S26", "Account Officer S26"),      # 6.2% short (HIGH)
+        ("S29", "2026-12-24", "flour", 70.0, 69.8, "SI S29", "MIS Officer S29"),
+    ]
+    for sid, dt_str, iid, sent, weighed, c1, c2 in deliveries_seed:
+        diff = round(sent - weighed, 2)
+        pct = round((diff / sent) * 100, 2) if sent > 0 else 0.0
+        flag = 1 if pct > 1.0 else 0
+        st_name = "SI Kashif Mehmood" if sid == "S11" else f"SI {station_map[sid]['short_name']}"
+        conn.execute(
+            "INSERT INTO ration_deliveries (station_id,date,item_id,qty_sent,qty_weighed,shortage_qty,shortage_pct,is_shortage_flag,checker_1,checker_2,entered_by,device_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, dt_str, iid, sent, weighed, diff, pct, flag, c1, c2, st_name, f"DEV-{sid}-01", f"{dt_str}T11:00:00Z"),
+        )
+
+    # Waste logs (within week 2026-12-21..2026-12-27)
+    waste_seed = [
+        ("S11", "2026-12-24", "vegetables", 1.8, "Trimming & wilted greens", "Sepoy Zeeshan Akram"),
+        ("S19", "2026-12-23", "flour", 6.5, "Moisture damage in store room", "SI Sukkur Barrage"),
+        ("S10", "2026-12-25", "rice", 3.2, "Spillage during delivery transfer", "SI Chashma Bridge"),
+        ("S25", "2026-12-24", "tomatoes", 2.0, "Heat spoilage", "SI Sukkar-Multan M5"),
+        ("S13", "2026-12-25", "milk", 2.5, "Soured before boiling", "Sepoy S13"),
+        ("S26", "2026-12-26", "potatoes", 3.0, "Bruised sacks on arrival", "SI Hub-Maochko"),
+    ]
+    for sid, dt_str, iid, qty, reason, actor in waste_seed:
+        # Ensure valid item_id ('tomatoes' maps to 'vegetables')
+        valid_iid = "vegetables" if iid == "tomatoes" else iid
+        conn.execute(
+            "INSERT INTO waste_logs (station_id,date,item_id,qty,reason,entered_by,created_at) VALUES (?,?,?,?,?,?,?)",
+            (sid, dt_str, valid_iid, qty, reason, actor, f"{dt_str}T17:15:00Z"),
+        )
+
+    # HQ-approved weekly menus (week 2026-12-21; milk tea only, desi breakfasts, daily meat)
+    std_plan = {
         "Mon": {"breakfast": DISH_CATALOGUE[0], "lunch": DISH_CATALOGUE[12], "dinner": DISH_CATALOGUE[26]},
         "Tue": {"breakfast": DISH_CATALOGUE[1], "lunch": DISH_CATALOGUE[14], "dinner": DISH_CATALOGUE[27]},
         "Wed": {"breakfast": DISH_CATALOGUE[2], "lunch": DISH_CATALOGUE[13], "dinner": DISH_CATALOGUE[28]},
@@ -489,39 +611,285 @@ def _seed(conn: sqlite3.Connection) -> None:
         "Sat": {"breakfast": DISH_CATALOGUE[5], "lunch": DISH_CATALOGUE[18], "dinner": DISH_CATALOGUE[30]},
         "Sun": {"breakfast": DISH_CATALOGUE[4], "lunch": DISH_CATALOGUE[21], "dinner": DISH_CATALOGUE[35]},
     }
-    conn.execute(
-        "INSERT INTO weekly_menus (station_id,week_start,status,target_calories,budget_per_day,location_importance,activity_profile,weather_mode,weather_summary_json,plan_json,shopping_list_json,stats_json,created_by,created_at,approved_by,approved_at) VALUES ('S11','2026-12-21','approved',2800,450,'balanced','standard','normal',?,?,?,?,?,?,?,?)",
-        (json.dumps({"temp_c": 17, "humidity": 46, "condition": "Clear & Cool", "season": "winter", "source": "climate_profile", "advisory": "Desi winter comfort meals with daily meat and milk tea."}), json.dumps(s11_plan), json.dumps([]), json.dumps({"avg_calories": 2792, "avg_cost": 428, "avg_protein_g": 94, "location_fit_pct": 82, "meat_days_count": 7}), "DC Rashid Anwar", "2026-12-21T08:00:00Z", "DC Rashid Anwar", "2026-12-21T09:00:00Z"),
-    )
-
-    # One initial meal log for S11 today (breakfast) with its real stock usage deductions
-    food_price = {f["id"]: float(f["standard_price"]) for f in FOOD_ITEMS}
-    bf_dish = DISH_CATALOGUE[4]  # Halwa puri + channa (Sunday)
-    cur_ml = conn.execute(
-        "INSERT INTO meal_logs (station_id,date,meal_type,planned_menu,served_as_planned,actual_menu,people_served,people_present,photo_hash,photo_reused_flag,entered_by,device_id,created_at) VALUES ('S11','2026-12-27','breakfast',?,1,?,36,36,'seed-hash-s11-bfast',0,'Sepoy Zeeshan Akram','DEV-S11-COOK','2026-12-27T08:40:00Z')",
-        (bf_dish["name"], bf_dish["name"]),
-    )
-    ml_id = cur_ml.lastrowid
-    for ing in bf_dish["ingredients"]:
-        iid = ing["item_id"]
-        q_used = round(36 * float(ing["qty_per_person"]), 2)
-        u_cost = food_price.get(iid, 100.0)
+    for sid in ("S11", "S01", "S04", "S06", "S10", "S13", "S18", "S19", "S23", "S25", "S26"):
+        st = station_map[sid]
         conn.execute(
-            "INSERT INTO stock_usage_logs (station_id,date,meal_log_id,item_id,qty_used,unit_cost,total_cost,dish_name,people_served,created_at) VALUES ('S11','2026-12-27',?,?,?,?,?,?,36,'2026-12-27T08:40:00Z')",
-            (ml_id, iid, q_used, u_cost, round(q_used * u_cost, 2), bf_dish["name"]),
+            "INSERT INTO weekly_menus (station_id,week_start,status,target_calories,budget_per_day,location_importance,activity_profile,weather_mode,weather_summary_json,plan_json,shopping_list_json,stats_json,created_by,created_at,approved_by,approved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                sid, "2026-12-21", "approved", 2800, 450, "balanced", "standard", "normal",
+                json.dumps({"temp_c": st["avg_temp_dec"], "humidity": st["humidity_dec"], "condition": "Clear & Cool", "season": "winter", "source": "climate_profile", "advisory": "Desi winter comfort meals with daily meat and milk tea."}),
+                json.dumps(std_plan), json.dumps([]),
+                json.dumps({"avg_calories": 2792, "avg_cost": 428, "avg_protein_g": 94, "location_fit_pct": 82, "meat_days_count": 7}),
+                "DC Rashid Anwar", "2026-12-21T08:00:00Z", "DC Rashid Anwar", "2026-12-21T09:00:00Z",
+            ),
         )
-    conn.execute("INSERT INTO photo_registry VALUES ('seed-hash-s11-bfast','S11','meal_log:2026-12-27:breakfast','2026-12-27T08:40:00Z')")
 
-    # 1 week of anonymous feedback (ZERO identifying fields!)
-    for r in (4, 5, 4, 4, 5):
-        conn.execute("INSERT INTO meal_feedback (station_id,date,meal_type,rating) VALUES ('S11','2026-12-27','breakfast',?)", (r,))
-    for r in (4, 5, 3):
-        conn.execute("INSERT INTO meal_feedback (station_id,date,meal_type,rating) VALUES ('S11','2026-12-26','lunch',?)", (r,))
+    # Meal service logs with real stock_usage_logs deductions across ALL 31 stations
+    # Includes deviations, headcount mismatches (>15%), and reused meal photo hashes (S10, S13)
+    food_price = {f["id"]: float(f["standard_price"]) for f in FOOD_ITEMS}
 
-    # Minimal 1-week audit trail
-    conn.execute("INSERT INTO audit_trail (actor,role,station_id,action,entity,details,device_id,created_at) VALUES ('DC Rashid Anwar','hq','S11','save_menu','weekly_menus','Approved weekly menu for DES Ghazi Ghat (week 2026-12-21)','HQ-WEB-01','2026-12-21T09:00:00Z')")
-    conn.execute("INSERT INTO audit_trail (actor,role,station_id,action,entity,details,device_id,created_at) VALUES ('Account Officer Salman Qureshi','accounts','S11','approve_funds','fund_releases','Approved weekly funds for week 2026-12-21','ACC-WEB-01','2026-12-21T10:15:00Z')")
-    conn.execute("INSERT INTO audit_trail (actor,role,station_id,action,entity,details,device_id,created_at) VALUES ('SI Kashif Mehmood','station_in_charge','S11','request_correction','attendance_corrections','Requested change for Zeeshan Akram (2026-12-26): Present -> On leave (APR-7781)','DEV-S11-01','2026-12-26T16:20:00Z')")
+    def log_seed_meal(
+        sid: str, dt_str: str, meal_type: str, dish: dict, served: int, present: int,
+        as_planned: int = 1, actual_name: str | None = None, dev_reason: str | None = None,
+        photo_hash: str | None = None, reused: int = 0, tm: str = "13:15:00Z",
+    ) -> None:
+        actual = actual_name or dish["name"]
+        actor = "Sepoy Zeeshan Akram" if sid == "S11" else f"Sepoy {station_map[sid]['short_name']}"
+        ph = photo_hash or f"seed-{sid}-{dt_str}-{meal_type}"
+        cur = conn.execute(
+            "INSERT INTO meal_logs (station_id,date,meal_type,planned_menu,served_as_planned,actual_menu,deviation_reason,people_served,people_present,photo_hash,photo_reused_flag,entered_by,device_id,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, dt_str, meal_type, dish["name"], as_planned, actual, dev_reason, served, present, ph, reused, actor, f"DEV-{sid}-COOK", f"{dt_str}T{tm}"),
+        )
+        ml_id = cur.lastrowid
+        for ing in dish["ingredients"]:
+            iid = ing["item_id"]
+            q_used = round(served * float(ing["qty_per_person"]), 2)
+            u_cost = food_price.get(iid, 100.0)
+            conn.execute(
+                "INSERT INTO stock_usage_logs (station_id,date,meal_log_id,item_id,qty_used,unit_cost,total_cost,dish_name,people_served,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (sid, dt_str, ml_id, iid, q_used, u_cost, round(q_used * u_cost, 2), actual, served, f"{dt_str}T{tm}"),
+            )
+        if not reused:
+            conn.execute("INSERT OR IGNORE INTO photo_registry VALUES (?,?,?,?)", (ph, sid, f"meal_log:{dt_str}:{meal_type}", f"{dt_str}T{tm}"))
+
+    for s in STATIONS_DATA:
+        sid = s["id"]
+        hc = s["personnel_count"]
+        if sid == "S11":
+            log_seed_meal("S11", "2026-12-26", "lunch", DISH_CATALOGUE[18], 35, 36, tm="13:20:00Z")
+            log_seed_meal("S11", "2026-12-27", "breakfast", DISH_CATALOGUE[4], 36, 36, tm="08:40:00Z")
+        elif sid == "S10":  # Reused photo + deviation + headcount mismatch
+            log_seed_meal(sid, "2026-12-24", "lunch", DISH_CATALOGUE[13], hc, hc, photo_hash="seed-reuse-s10-lunch", tm="13:10:00Z")
+            log_seed_meal(sid, "2026-12-25", "lunch", DISH_CATALOGUE[25], round(hc * 0.72), hc, as_planned=0, actual_name="Daal chana + roti (2)", dev_reason="Chicken delivery delayed", photo_hash="seed-reuse-s10-lunch", reused=1, tm="13:25:00Z")
+            log_seed_meal(sid, "2026-12-26", "dinner", DISH_CATALOGUE[30], round(hc * 0.95), hc, tm="20:10:00Z")
+        elif sid == "S13":  # Reused photo + headcount mismatch + deviation
+            log_seed_meal(sid, "2026-12-23", "lunch", DISH_CATALOGUE[13], hc, hc, photo_hash="seed-reuse-s13-lunch", tm="13:05:00Z")
+            log_seed_meal(sid, "2026-12-25", "dinner", DISH_CATALOGUE[29], round(hc * 0.68), hc, as_planned=0, actual_name="Egg curry + roti (2)", dev_reason="Short gas pressure", photo_hash="seed-reuse-s13-lunch", reused=1, tm="20:20:00Z")
+        elif sid == "S23":  # Deviations + headcount mismatch
+            log_seed_meal(sid, "2026-12-24", "lunch", DISH_CATALOGUE[25], round(hc * 0.70), hc, as_planned=0, actual_name="Aloo matar + roti (2)", dev_reason="Local market closed", tm="13:30:00Z")
+            log_seed_meal(sid, "2026-12-26", "dinner", DISH_CATALOGUE[30], round(hc * 0.76), hc, as_planned=0, actual_name="Moong masoor daal + rice", dev_reason="Cook substituted menu", tm="20:15:00Z")
+        elif sid == "S19":
+            log_seed_meal(sid, "2026-12-24", "lunch", DISH_CATALOGUE[25], round(hc * 0.75), hc, as_planned=0, actual_name="Daal chana + roti (2)", dev_reason="Flour stock running low", tm="13:15:00Z")
+            log_seed_meal(sid, "2026-12-26", "dinner", DISH_CATALOGUE[30], hc, hc, tm="20:05:00Z")
+        elif sid == "S25":
+            log_seed_meal(sid, "2026-12-24", "lunch", DISH_CATALOGUE[25], round(hc * 0.78), hc, as_planned=0, actual_name="Mixed sabzi + roti (2)", dev_reason="Supplier short", tm="13:20:00Z")
+            log_seed_meal(sid, "2026-12-26", "dinner", DISH_CATALOGUE[30], hc, hc, tm="20:20:00Z")
+        elif sid == "S26":
+            log_seed_meal(sid, "2026-12-25", "lunch", DISH_CATALOGUE[19], round(hc * 0.74), hc, as_planned=0, actual_name="Daal mash + roti (2)", dev_reason="Gas cylinder ran out", tm="13:35:00Z")
+        elif sid in ("S07", "S08", "S22", "S24"):
+            log_seed_meal(sid, "2026-12-25", "lunch", DISH_CATALOGUE[19], hc, hc, as_planned=0, actual_name="Daal chana + roti (2)", dev_reason="Adjusted due to weekend duty", tm="13:15:00Z")
+            log_seed_meal(sid, "2026-12-26", "breakfast", DISH_CATALOGUE[0], max(1, hc - 1), hc, tm="08:25:00Z")
+        else:
+            log_seed_meal(sid, "2026-12-26", "lunch", DISH_CATALOGUE[18], max(1, hc - 1), hc, tm="13:15:00Z")
+
+    # Anonymous feedback (ZERO identifying columns!) — mix of >=5 (low & high) and <5 (hidden privacy test)
+    fb_seed = {
+        "S11": [("2026-12-27", "breakfast", [4, 5, 4, 4, 5]), ("2026-12-26", "lunch", [4, 5, 3])],
+        "S06": [("2026-12-26", "lunch", [5, 5, 4, 5, 4, 5])],
+        "S01": [("2026-12-26", "lunch", [4, 4, 5, 4, 4])],
+        "S18": [("2026-12-26", "lunch", [5, 4, 5, 4, 5])],
+        "S19": [("2026-12-25", "lunch", [2, 2, 3, 2, 1, 2])],       # Low avg 2.0
+        "S25": [("2026-12-25", "lunch", [2, 1, 2, 3, 2, 2])],       # Low avg 2.0
+        "S13": [("2026-12-25", "dinner", [2, 2, 2, 1, 3])],         # Low avg 2.0
+        "S10": [("2026-12-25", "lunch", [2, 3, 2, 2, 3])],          # Low avg 2.4
+        "S26": [("2026-12-25", "lunch", [3, 2, 2, 2, 3])],          # Low avg 2.4
+        "S08": [("2026-12-25", "lunch", [3, 2, 3, 2, 2])],          # Low avg 2.4
+        "S04": [("2026-12-26", "lunch", [4, 3, 4])],                # <5 (hidden)
+        "S22": [("2026-12-25", "lunch", [3, 3, 4, 3])],             # <5 (hidden)
+    }
+    for sid, groups in fb_seed.items():
+        for dt_str, mt, ratings in groups:
+            for r in ratings:
+                conn.execute("INSERT INTO meal_feedback (station_id,date,meal_type,rating) VALUES (?,?,?,?)", (sid, dt_str, mt, r))
+
+    # Sunday counts for week 2026-12-21 (28 done, 3 pending including S11 for live demo)
+    pending_counts = {"S11", "S09", "S04"}
+    variance_specs = {
+        "S19": (5.4, 4.3, 0),   # cash 5.4%, stock 4.3%, late
+        "S25": (3.8, 2.9, 1),   # cash 3.8%, stock 2.9%, on time
+        "S10": (3.6, 3.1, 1),   # cash 3.6%, stock 3.1%, on time
+        "S13": (2.8, 4.1, 1),   # cash 2.8%, stock 4.1%, on time
+        "S26": (4.2, 3.5, 0),   # cash 4.2%, stock 3.5%, late
+        "S23": (4.9, 5.2, 1),   # cash 4.9%, stock 5.2%, on time
+        "S08": (1.8, 2.4, 0),   # medium, late
+        "S22": (0.8, 2.7, 1),   # stock variance
+    }
+    for si, s in enumerate(STATIONS_DATA):
+        sid = s["id"]
+        if sid in pending_counts:
+            continue
+        base_cash = float(conn.execute("SELECT opening_cash_balance FROM stations WHERE id = ?", (sid,)).fetchone()[0])
+        funds_sum = float(conn.execute("SELECT COALESCE(SUM(released_amount),0) FROM fund_releases WHERE station_id = ?", (sid,)).fetchone()[0])
+        pur_sum = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ?", (sid,)).fetchone()[0])
+        book_cash = round(base_cash + funds_sum - pur_sum, 2)
+        book_stock = round(s["personnel_count"] * 4200.0, 2)
+        c_pct, s_pct, on_time = variance_specs.get(sid, (0.2 if si % 2 == 0 else -0.1, 0.3 if si % 3 == 0 else 0.0, 1))
+        cash_diff = round(-(book_cash * c_pct / 100.0), 2)
+        stock_diff = round(-(book_stock * s_pct / 100.0), 2)
+        flagged = 1 if (abs(c_pct) > 1.0 or abs(s_pct) > 2.0) else 0
+        signed_at = "2026-12-27T21:30:00Z" if on_time == 0 else "2026-12-27T11:45:00Z"
+        conn.execute(
+            "INSERT INTO sunday_counts (station_id,week_start,book_cash,counted_cash,cash_diff,cash_diff_pct,book_stock_value,counted_stock_value,stock_diff,stock_diff_pct,items_json,signer_1,signer_2,on_time,flagged_to_hq,signed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                sid, "2026-12-21", book_cash, round(book_cash + cash_diff, 2), cash_diff, -abs(c_pct) if c_pct else 0.0,
+                book_stock, round(book_stock + stock_diff, 2), stock_diff, -abs(s_pct) if s_pct else 0.0,
+                json.dumps([{"item_id": "flour", "book": 250, "counted": round(250 * (1 - s_pct / 100.0), 1)}]),
+                f"SI {s['short_name']}", f"MIS Officer {s['short_name']}", on_time, flagged, signed_at,
+            ),
+        )
+
+    # Offline sync logs (flagged delays, clock skew & conflicts + clean synced entries)
+    sync_seed = [
+        ("UUID-S19-01", "S19", "purchase", '{"item":"oil","qty":18}', "DEV-S19-01", "SI Sukkur Barrage", "2026-12-23T06:00:00Z", "2026-12-27T08:30:00Z", "remote", 98.5, 1, 0, 1, "Submitted after locked week cut-off", "flagged"),
+        ("UUID-S25-01", "S25", "meal_log", '{"meal":"lunch","served":48}', "DEV-S25-COOK", "Sepoy S25", "2026-12-28T09:00:00Z", "2026-12-27T07:20:00Z", "remote", 0.0, 0, 1, 0, "Device clock set +25h ahead", "flagged"),
+        ("UUID-S13-01", "S13", "attendance", '{"date":"2026-12-25","present":29}', "DEV-S13-01", "SI Tarbela", "2026-12-25T07:40:00Z", "2026-12-26T18:50:00Z", "good", 35.2, 1, 0, 1, "Delayed >24h on good signal + edit conflict", "flagged"),
+        ("UUID-S10-01", "S10", "purchase", '{"item":"rice","qty":35}', "DEV-S10-01", "SI Chashma Bridge", "2026-12-24T05:00:00Z", "2026-12-27T12:00:00Z", "remote", 79.0, 1, 0, 0, "Duplicate ref entered offline", "flagged"),
+        ("UUID-S08-01", "S08", "meal_log", '{"meal":"dinner","served":26}', "DEV-S08-COOK", "Sepoy S08", "2026-12-23T19:00:00Z", "2026-12-27T02:00:00Z", "weak", 79.0, 1, 0, 0, "Exceeded 72h weak-signal threshold", "flagged"),
+        ("UUID-S01-01", "S01", "meal_log", '{"meal":"lunch","served":31}', "DEV-S01-COOK", "Sepoy S01", "2026-12-26T13:15:00Z", "2026-12-26T13:22:00Z", "good", 0.1, 0, 0, 0, None, "synced"),
+        ("UUID-S14-01", "S14", "purchase", '{"item":"chicken","qty":12}', "DEV-S14-01", "SI Attock", "2026-12-23T11:20:00Z", "2026-12-23T11:28:00Z", "good", 0.1, 0, 0, 0, None, "synced"),
+    ]
+    conn.executemany(
+        "INSERT INTO sync_logs (local_uuid,station_id,record_type,payload_json,device_id,entered_by,entered_at,received_at,signal_quality,delay_hours,is_late,is_future_clock,is_conflict,conflict_note,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        sync_seed,
+    )
+
+    # Audit visits & findings (open, overdue, closed)
+    conn.executemany(
+        "INSERT INTO audit_visits (station_id,visit_date,note,status,scheduled_by,created_at) VALUES (?,?,?,?,?,?)",
+        [
+            ("S19", "2026-12-29", "Verify 7.4% flour weighing shortage & cash variance", "scheduled", "DC Rashid Anwar", "2026-12-27T09:10:00Z"),
+            ("S25", "2026-12-30", "Inspect duplicate chicken bills & single-shop spend", "scheduled", "DC Rashid Anwar", "2026-12-27T09:20:00Z"),
+            ("S10", "2026-12-31", "Check reused meal photo & overpriced rice bills", "scheduled", "DC Rashid Anwar", "2026-12-27T09:30:00Z"),
+            ("S13", "2026-12-26", "Unannounced stock & photo audit completed", "completed", "DC Rashid Anwar", "2026-12-24T08:00:00Z"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO audit_findings (station_id,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        [
+            ("S19", "Flour delivery weighed 7.4% below delivery note without supplier credit note", "high", "SI Sukkur Barrage", "2026-12-31", "open", "MIS Officer Sana Tariq", "2026-12-23T15:00:00Z", "2026-12-23T15:00:00Z"),
+            ("S25", "Repeated chicken invoices R-2501/R-2502 from same supplier 36% above usual price", "high", "SI Sukkar-Multan M5", "2026-12-26", "overdue", "MIS Officer Sana Tariq", "2026-12-24T11:30:00Z", "2026-12-27T08:00:00Z"),
+            ("S10", "Reused lunch meal photo fingerprint detected between Dec 24 and Dec 25", "high", "SI Chashma Bridge", "2027-01-02", "open", "MIS Officer Sana Tariq", "2026-12-26T10:00:00Z", "2026-12-26T10:00:00Z"),
+            ("S13", "Sunday stock count differed by 4.1% and upload arrived 35h late", "medium", "SI Tarbela", "2026-12-30", "open", "MIS Officer Sana Tariq", "2026-12-27T12:15:00Z", "2026-12-27T12:15:00Z"),
+            ("S26", "2 of 3 purchases lacked printed bills (weak-proof vouchers)", "medium", "SI Hub-Maochko", "2026-12-25", "overdue", "MIS Officer Sana Tariq", "2026-12-23T16:00:00Z", "2026-12-27T08:00:00Z"),
+            ("S06", "Minor handwritten receipt date formatting corrected on filing", "low", "SI Multan", "2026-12-24", "closed", "MIS Officer Sana Tariq", "2026-12-22T14:00:00Z", "2026-12-24T09:00:00Z"),
+        ],
+    )
+
+    # Pre-built Station Reports (all statuses: submitted, approved, returned, audit_flagged;
+    # S11 left unsubmitted so SI can generate & send a live report immediately)
+    def seed_station_report(sid: str, title: str, notes: str, status: str, rev_by: str | None = None, rev_at: str | None = None, rev_note: str | None = None, sub_at: str = "2026-12-27T12:00:00Z") -> None:
+        st = station_map[sid]
+        p_rows = conn.execute(
+            "SELECT p.*, f.name as item_name, f.unit, sp.name as supplier_name FROM purchases p "
+            "JOIN food_items f ON f.id = p.item_id JOIN suppliers sp ON sp.id = p.supplier_id "
+            "WHERE p.station_id = ? AND p.date BETWEEN '2026-12-21' AND '2026-12-27' ORDER BY p.date, p.id",
+            (sid,),
+        ).fetchall()
+        exp_list, proofs = [], []
+        for pr in p_rows:
+            d = dict(pr)
+            ref = d.get("voucher_no") or d.get("bill_no") or "—"
+            d.pop("photo_data", None)
+            exp_list.append({**d, "has_photo": False, "proof_ref": ref})
+            proofs.append({
+                "kind": "purchase", "date": d["date"],
+                "title": f"{d['item_name']} — {d['supplier_name']} ({round(float(d['total_amount'])):,} Rs)",
+                "proof_type": d["proof_type"], "reference": ref, "weak_proof": bool(d["weak_proof"]),
+                "photo_hash": d.get("photo_hash"), "photo_data": None, "second_checker": d.get("second_checker"),
+            })
+        ml_rows = conn.execute("SELECT * FROM meal_logs WHERE station_id = ? AND date BETWEEN '2026-12-21' AND '2026-12-27' ORDER BY date, id", (sid,)).fetchall()
+        meal_list = []
+        for mr in ml_rows:
+            md = dict(mr)
+            md.pop("photo_data", None)
+            ded = [dict(x) for x in conn.execute("SELECT u.*, f.name as item_name, f.unit FROM stock_usage_logs u JOIN food_items f ON f.id = u.item_id WHERE u.meal_log_id = ?", (md["id"],)).fetchall()]
+            mc = round(sum(float(x["total_cost"]) for x in ded), 2)
+            meal_list.append({**md, "has_photo": False, "stock_items_used": len(ded), "meal_stock_cost": mc, "deductions": ded})
+            proofs.append({
+                "kind": "meal_photo", "date": md["date"],
+                "title": f"{md['meal_type'].title()} meal log — {md['actual_menu']} ({md['people_served']} served)",
+                "proof_type": "reused_flag" if md["photo_reused_flag"] else "meal_photo",
+                "reference": (md.get("photo_hash") or "")[:16], "weak_proof": bool(md["photo_reused_flag"]),
+                "photo_hash": md.get("photo_hash"), "photo_data": None, "second_checker": None,
+            })
+        del_rows = [dict(x) for x in conn.execute("SELECT d.*, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? AND d.date BETWEEN '2026-12-21' AND '2026-12-27'", (sid,)).fetchall()]
+        for dr in del_rows:
+            proofs.append({
+                "kind": "ration_weighing", "date": dr["date"],
+                "title": f"{dr['item_name']} weighing (sent {dr['qty_sent']} / weighed {dr['qty_weighed']} {dr['unit']})",
+                "proof_type": "shortage_flag" if dr["is_shortage_flag"] else "dual_checked",
+                "reference": f"{dr['checker_1']} + {dr['checker_2']}", "weak_proof": bool(dr["is_shortage_flag"]),
+                "photo_hash": None, "photo_data": None, "second_checker": dr["checker_2"],
+            })
+        opening_cash = float(st["opening_cash_balance"] if "opening_cash_balance" in st else conn.execute("SELECT opening_cash_balance FROM stations WHERE id = ?", (sid,)).fetchone()[0])
+        funds_alloc = float(conn.execute("SELECT COALESCE(SUM(released_amount),0) FROM fund_releases WHERE station_id = ?", (sid,)).fetchone()[0])
+        exp_total = round(sum(float(x["total_amount"]) for x in exp_list), 2)
+        meal_cost = round(sum(float(x["meal_stock_cost"]) for x in meal_list), 2)
+        # Lightweight stock snapshot using current baseline/deliveries/purchases/usage/waste
+        items = conn.execute("SELECT * FROM food_items ORDER BY is_bulk_ration DESC, name ASC").fetchall()
+        stocks_snap = []
+        total_sv = 0.0
+        for fi in items:
+            iid = fi["id"]
+            op = float((conn.execute("SELECT opening_qty FROM stock_baseline WHERE station_id=? AND item_id=?", (sid, iid)).fetchone() or [0])[0])
+            dl = float(conn.execute("SELECT COALESCE(SUM(qty_weighed),0) FROM ration_deliveries WHERE station_id=? AND item_id=?", (sid, iid)).fetchone()[0])
+            pu = float(conn.execute("SELECT COALESCE(SUM(qty),0) FROM purchases WHERE station_id=? AND item_id=?", (sid, iid)).fetchone()[0])
+            us = float(conn.execute("SELECT COALESCE(SUM(qty_used),0) FROM stock_usage_logs WHERE station_id=? AND item_id=?", (sid, iid)).fetchone()[0])
+            wa = float(conn.execute("SELECT COALESCE(SUM(qty),0) FROM waste_logs WHERE station_id=? AND item_id=?", (sid, iid)).fetchone()[0])
+            rem = max(0.0, round(op + dl + pu - us - wa, 2))
+            need = max(0.1, round(st["personnel_count"] * float(fi["daily_norm_per_person"]), 2))
+            doc = round(rem / need, 1)
+            sv = round(rem * float(fi["standard_price"]), 2)
+            total_sv += sv
+            stocks_snap.append({
+                "item_id": iid, "name": fi["name"], "unit": fi["unit"], "category": fi["category"],
+                "standard_price": float(fi["standard_price"]), "opening_qty": op, "deliveries_qty": dl,
+                "purchases_qty": pu, "food_used_qty": us, "waste_qty": wa, "remaining_qty": rem,
+                "stock_value": sv, "daily_need": need, "days_of_cover": doc,
+                "status": "low" if doc < 2 else ("amber" if doc < 4 else "enough"),
+                "label": "Low - reorder now" if doc < 2 else ("Getting low" if doc < 4 else "Enough"),
+            })
+        fb_rows = conn.execute("SELECT meal_type, rating FROM meal_feedback WHERE station_id = ? AND date BETWEEN '2026-12-21' AND '2026-12-27'", (sid,)).fetchall()
+        fb_cnt = len(fb_rows)
+        fb_avg = round(sum(int(r["rating"]) for r in fb_rows) / fb_cnt, 2) if fb_cnt >= 5 else None
+        summary = {
+            "station": {"id": sid, "name": st["name"], "short_name": st["short_name"], "city": st["city"], "province": st["province"], "personnel_count": st["personnel_count"]},
+            "week_start": "2026-12-21", "week_end": "2026-12-27",
+            "budget": {"station_id": sid, "opening_balance": opening_cash, "funds_allocated": funds_alloc, "total_allocated": opening_cash + funds_alloc, "total_purchases": exp_total, "remaining_budget": opening_cash + funds_alloc - exp_total, "meal_stock_cost": meal_cost, "current_stock_value": round(total_sv, 2)},
+            "expenses": exp_list, "expenses_total": exp_total, "weak_proof_count": sum(1 for x in exp_list if x["weak_proof"]),
+            "deliveries": del_rows, "stocks": stocks_snap, "meals": meal_list,
+            "meals_total_served": sum(int(m["people_served"]) for m in meal_list), "meals_total_cost": meal_cost,
+            "feedback": {"total_count": fb_cnt, "avg_rating": fb_avg, "hidden_reason": None if fb_cnt >= 5 else "Shown only when at least 5 anonymous ratings exist"},
+            "proofs": proofs,
+        }
+        conn.execute(
+            "INSERT INTO station_reports (station_id,week_start,week_end,title,notes,summary_json,proofs_json,status,submitted_by,submitted_at,reviewed_by,reviewed_at,review_note,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, "2026-12-21", "2026-12-27", title, notes, json.dumps(summary), json.dumps(proofs), status, f"SI {st['short_name']}", sub_at, rev_by, rev_at, rev_note, sub_at),
+        )
+
+    seed_station_report("S19", "Weekly Report — DES Sukkur Barrage (21–27 Dec)", "Includes flour weighing note and two remote no-bill vouchers.", "audit_flagged", "MIS Officer Sana Tariq", "2026-12-27T14:20:00Z", "Flagged: 7.4% flour shortage, duplicate oil bill, and 5.4% cash diff.", "2026-12-27T11:30:00Z")
+    seed_station_report("S25", "Weekly Report — DES Sukkar-Multan M5 (21–27 Dec)", "All week purchases and meal logs attached.", "submitted", sub_at="2026-12-27T12:15:00Z")
+    seed_station_report("S10", "Weekly Report — DES Chashma Bridge (21–27 Dec)", "Submitted with rice/chicken bills.", "returned", "DC Rashid Anwar", "2026-12-27T15:00:00Z", "Please attach original printed bill for HW-1004/HW-1005 and retake Dec 25 lunch photo.", "2026-12-27T11:00:00Z")
+    seed_station_report("S13", "Weekly Report — MES Tarbela (21–27 Dec)", "Weekly expenses, stock usage, and feedback bundle.", "submitted", sub_at="2026-12-27T12:45:00Z")
+    seed_station_report("S06", "Weekly Report — HQ-Indus Multan (21–27 Dec)", "Clean week with full printed bills and balanced count.", "approved", "DC Rashid Anwar", "2026-12-27T14:00:00Z", "Verified against ledger and proofs.", "2026-12-27T10:30:00Z")
+    seed_station_report("S18", "Weekly Report — Sub-Office Karachi (21–27 Dec)", "Balanced week with coastal menu compliance.", "approved", "DC Rashid Anwar", "2026-12-27T14:10:00Z", "Approved — all proofs complete.", "2026-12-27T10:45:00Z")
+
+    # Immutable 1-week audit trail
+    conn.executemany(
+        "INSERT INTO audit_trail (actor,role,station_id,action,entity,details,device_id,created_at) VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("DC Rashid Anwar", "hq", "S11", "save_menu", "weekly_menus", "Approved weekly menu for DES Ghazi Ghat (week 2026-12-21)", "HQ-WEB-01", "2026-12-21T09:00:00Z"),
+            ("Account Officer Salman Qureshi", "accounts", "S11", "approve_funds", "fund_releases", "Approved weekly funds for 28 stations (week 2026-12-21)", "ACC-WEB-01", "2026-12-21T10:15:00Z"),
+            ("MIS Officer Sana Tariq", "auditor", "S19", "add_finding", "audit_findings", "Logged high finding: 7.4% flour shortage at DES Sukkur Barrage", "AUD-WEB-01", "2026-12-23T15:00:00Z"),
+            ("MIS Officer Sana Tariq", "auditor", "S25", "add_finding", "audit_findings", "Logged high finding: repeated overpriced chicken bills at M5 Motorway", "AUD-WEB-01", "2026-12-24T11:30:00Z"),
+            ("SI Kashif Mehmood", "station_in_charge", "S11", "request_correction", "attendance_corrections", "Requested change for Zeeshan Akram (2026-12-26): Present -> On leave (APR-7781)", "DEV-S11-01", "2026-12-26T16:20:00Z"),
+            ("DC Rashid Anwar", "hq", "S19", "schedule_visit", "audit_visits", "Scheduled surprise visit for DES Sukkur Barrage on 2026-12-29", "HQ-WEB-01", "2026-12-27T09:10:00Z"),
+            ("DC Rashid Anwar", "hq", "S06", "report_approved", "station_reports", "Approved weekly report for HQ-Indus Multan", "HQ-WEB-01", "2026-12-27T14:00:00Z"),
+            ("MIS Officer Sana Tariq", "auditor", "S19", "report_audit_flagged", "station_reports", "Flagged DES Sukkur Barrage weekly report for audit inspection", "AUD-WEB-01", "2026-12-27T14:20:00Z"),
+        ],
+    )
 
 
 def log_audit_trail(actor: str, role: str, station_id: str | None, action: str, entity: str, details: str, device_id: str = "WEB") -> None:

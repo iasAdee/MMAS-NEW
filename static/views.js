@@ -2956,6 +2956,7 @@ async function viewStationReport(root) {
       api(`/api/reports/station-preview?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(weekStart)}`),
       api("/api/reports/station"),
     ]);
+    if (!root || !root.isConnected) return;
 
     root.innerHTML = `
       <div class="page-head">
@@ -2967,18 +2968,20 @@ async function viewStationReport(root) {
           <button type="button" class="btn btn-secondary btn-sm" id="sr-print-btn">Print report</button>
         </div>
       </div>
-      <div class="sub-tabs">
-        <button type="button" class="sub-tab ${tab === "generate" ? "active" : ""}" data-sr-tab="generate">Generate &amp; send report</button>
-        <button type="button" class="sub-tab ${tab === "history" ? "active" : ""}" data-sr-tab="history">Submitted reports (${(hist.reports || []).length})</button>
+      <div class="tabs">
+        <button type="button" class="tab-btn ${tab === "generate" ? "active" : ""}" data-sr-tab="generate">Generate &amp; send report</button>
+        <button type="button" class="tab-btn ${tab === "history" ? "active" : ""}" data-sr-tab="history">Submitted reports (${(hist.reports || []).length})</button>
       </div>
       <div id="sr-body"></div>
     `;
     root.querySelectorAll("[data-sr-tab]").forEach((b) => {
       b.onclick = () => { state.subTabs.station_report = b.getAttribute("data-sr-tab"); viewStationReport(root); };
     });
-    document.getElementById("sr-print-btn").onclick = () => window.print();
+    const printBtn = root.querySelector("#sr-print-btn");
+    if (printBtn) printBtn.onclick = () => window.print();
 
-    const body = document.getElementById("sr-body");
+    const body = root.querySelector("#sr-body");
+    if (!body) return;
     if (tab === "generate") {
       body.innerHTML = `
         <div class="banner teal">Previewing <strong>${esc(preview.station.id)} · ${esc(preview.station.name)}</strong> for week <strong>${esc(preview.week_start)} to ${esc(preview.week_end)}</strong>. Submitting freezes a snapshot with ${(preview.proofs || []).length} proof record(s) and sends it directly to HQ for approval &amp; audit.</div>
@@ -3005,7 +3008,8 @@ async function viewStationReport(root) {
           </div>
         </div>
       `;
-      document.getElementById("sr-proof-file").onchange = (e) => {
+      const proofFileEl = root.querySelector("#sr-proof-file");
+      if (proofFileEl) proofFileEl.onchange = (e) => {
         const file = e.target.files && e.target.files[0];
         if (!file) { state.reportProofName = ""; state.reportProofData = ""; return; }
         if (file.size > 2_500_000) {
@@ -3021,15 +3025,18 @@ async function viewStationReport(root) {
         };
         reader.readAsDataURL(file);
       };
-      document.getElementById("sr-submit-btn").onclick = async () => {
+      const submitBtn = root.querySelector("#sr-submit-btn");
+      if (submitBtn) submitBtn.onclick = async () => {
         try {
+          const titleEl = root.querySelector("#sr-title");
+          const notesEl = root.querySelector("#sr-notes");
           const res = await api("/api/reports/station/submit", {
             method: "POST",
             body: {
               station_id: preview.station.id,
               week_start: preview.week_start,
-              title: document.getElementById("sr-title").value.trim(),
-              notes: document.getElementById("sr-notes").value.trim(),
+              title: titleEl ? titleEl.value.trim() : "",
+              notes: notesEl ? notesEl.value.trim() : "",
               extra_proof_name: state.reportProofName || "",
               extra_proof_data: state.reportProofData || "",
             },
@@ -3087,6 +3094,7 @@ async function viewStationReport(root) {
   // HQ / Auditor / Accounts view of submitted station reports
   const filterStatus = state.subTabs.station_report_filter || "";
   const data = await api(`/api/reports/station${filterStatus ? `?status=${encodeURIComponent(filterStatus)}` : ""}`);
+  if (!root || !root.isConnected) return;
   const counts = data.counts || { submitted: 0, approved: 0, returned: 0, audit_flagged: 0 };
   const rows = data.reports || [];
 
@@ -3103,9 +3111,9 @@ async function viewStationReport(root) {
       <div class="kpi red"><div class="kpi-label">Audit flagged</div><div class="kpi-val">${counts.audit_flagged}</div></div>
       <div class="kpi"><div class="kpi-label">Returned</div><div class="kpi-val">${counts.returned}</div></div>
     </div>
-    <div class="sub-tabs">
+    <div class="tabs">
       ${[["", "All"], ["submitted", "Submitted"], ["approved", "Approved"], ["audit_flagged", "Audit flagged"], ["returned", "Returned"]].map(([val, lbl]) => `
-        <button type="button" class="sub-tab ${filterStatus === val ? "active" : ""}" data-sr-filter="${val}">${lbl}</button>
+        <button type="button" class="tab-btn ${filterStatus === val ? "active" : ""}" data-sr-filter="${val}">${lbl}</button>
       `).join("")}
     </div>
     <div class="card">
@@ -3172,8 +3180,10 @@ async function viewStationReport(root) {
           };
           const ab = document.getElementById("sr-act-approve");
           if (ab) ab.onclick = () => submitReview("approved");
-          document.getElementById("sr-act-return").onclick = () => submitReview("returned");
-          document.getElementById("sr-act-flag").onclick = () => submitReview("audit_flagged");
+          const rb = document.getElementById("sr-act-return");
+          if (rb) rb.onclick = () => submitReview("returned");
+          const fb = document.getElementById("sr-act-flag");
+          if (fb) fb.onclick = () => submitReview("audit_flagged");
         }
       } catch (err) { toast(err.message, "err"); }
     };
