@@ -1,0 +1,2 @@
+# MMAS runs purely on Python 3.11 standard library (sqlite3, http.server, hashlib, hmac, json, urllib.request).
+# Zero third-party pip packages required.

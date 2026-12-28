@@ -1,0 +1,6 @@
+{
+  "name": "MMAS — Mess Management & Audit System",
+  "description": "End-to-end Mess Management and Audit System implementing all 17 station, committee, accounts, HQ, audit, offline sync, and climate-aware intelligent meal recommendation workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

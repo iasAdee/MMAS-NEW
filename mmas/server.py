@@ -1,0 +1,1840 @@
+"""Pure Python 3.11 HTTP server & REST API for the Mess Management and Audit System (MMAS)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import mimetypes
+import os
+import re
+import traceback
+from http.server import BaseHTTPRequestHandler
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from .db import DAILY_MESS_RATE, get_conn, log_audit_trail
+from .engine import (
+    compute_all_warning_scores,
+    compute_stock_ledger,
+    compute_targets_and_report,
+    compute_warning_score,
+    generate_weekly_menu,
+    get_station_weather,
+)
+from .security import (
+    ROLE_ALLOWED_VIEWS,
+    ROLE_LABELS,
+    add_days,
+    csv_cell,
+    is_safe_date,
+    is_same_person,
+    is_valid_phone,
+    now_utc_iso,
+    sanitize_str,
+    sha256_hex,
+    sign_token,
+    today_iso,
+    verify_secret,
+    verify_token,
+    week_monday_iso,
+)
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+STATIC_DIR = os.path.realpath(os.path.join(BASE_DIR, "static"))
+MAX_BODY_BYTES = 6 * 1024 * 1024  # 6 MB cap (supports bill/meal photo uploads)
+SIGNAL_DELAY_LIMITS = {"good": 24.0, "strong": 24.0, "weak": 72.0, "remote": 120.0, "offline": 120.0}
+MEAL_TYPES = ("breakfast", "lunch", "dinner")
+VALID_ATT_STATUS = ("Present", "On leave", "R&R", "Temporary duty", "Absent")
+AWAY_REQUIRING_APPROVAL = ("On leave", "R&R", "Temporary duty")
+
+
+def _parse_iso_utc(value: str) -> dt.datetime | None:
+    try:
+        s = value.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def _row_dict(row: Any) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def _rows_list(rows: list[Any]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+def _get_station_menu_for_date(station_id: str, date_str: str) -> dict[str, str]:
+    conn = get_conn()
+    d = dt.date.fromisoformat(date_str)
+    day_abbr = d.strftime("%a")  # Mon..Sun
+    monday = (d - dt.timedelta(days=d.weekday())).isoformat()
+    row = conn.execute(
+        "SELECT plan_json, status FROM weekly_menus WHERE station_id = ? AND week_start = ? ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END LIMIT 1",
+        (station_id, monday),
+    ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT plan_json, status FROM weekly_menus WHERE station_id = ? ORDER BY week_start DESC LIMIT 1",
+            (station_id,),
+        ).fetchone()
+    if row:
+        try:
+            plan = json.loads(row["plan_json"])
+            day_plan = plan.get(day_abbr) or plan.get("Mon") or {}
+            return {
+                "breakfast": (day_plan.get("breakfast") or {}).get("name", "Paratha + masala tea"),
+                "lunch": (day_plan.get("lunch") or {}).get("name", "Daal chana + roti (2) + salad"),
+                "dinner": (day_plan.get("dinner") or {}).get("name", "Egg curry + roti (2)"),
+                "status": row["status"],
+            }
+        except Exception:
+            pass
+    return {
+        "breakfast": "Paratha + masala tea",
+        "lunch": "Daal chana + roti (2) + salad",
+        "dinner": "Egg curry + roti (2)",
+        "status": "default",
+    }
+
+
+def _get_present_headcount(station_id: str, date_str: str) -> int:
+    conn = get_conn()
+    cnt = conn.execute(
+        "SELECT COUNT(*) FROM attendance_records WHERE station_id = ? AND date = ? AND is_current = 1 AND status IN ('Present','Temporary duty')",
+        (station_id, date_str),
+    ).fetchone()[0]
+    if cnt and cnt > 0:
+        # Scale up if roster table is a subset of station personnel_count
+        total_roster = conn.execute("SELECT COUNT(*) FROM personnel WHERE station_id = ?", (station_id,)).fetchone()[0]
+        st = conn.execute("SELECT personnel_count FROM stations WHERE id = ?", (station_id,)).fetchone()
+        if st and total_roster > 0 and st["personnel_count"] > total_roster:
+            return round((cnt / total_roster) * int(st["personnel_count"]))
+        return int(cnt)
+    st = conn.execute("SELECT personnel_count FROM stations WHERE id = ?", (station_id,)).fetchone()
+    return int(st["personnel_count"]) if st else 36
+
+
+def _get_book_cash_and_stock(station_id: str, week_start: str) -> tuple[float, float, list[dict[str, Any]]]:
+    conn = get_conn()
+    st = conn.execute("SELECT opening_cash_balance FROM stations WHERE id = ?", (station_id,)).fetchone()
+    opening = float(st["opening_cash_balance"]) if st else 143200.0
+    prev_fund = conn.execute(
+        "SELECT balance_carried_out FROM fund_releases WHERE station_id = ? AND week_start < ? ORDER BY week_start DESC LIMIT 1",
+        (station_id, week_start),
+    ).fetchone()
+    cur_fund = conn.execute(
+        "SELECT released_amount FROM fund_releases WHERE station_id = ? AND week_start = ?",
+        (station_id, week_start),
+    ).fetchone()
+    if station_id == "S11":
+        book_cash = opening
+    else:
+        base = float(prev_fund["balance_carried_out"]) if prev_fund else opening
+        rel = float(cur_fund["released_amount"]) if cur_fund else 0.0
+        spent = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ? AND date >= ? AND date <= ?", (station_id, week_start, add_days(week_start, 6))).fetchone()[0])
+        book_cash = max(0.0, round(base + rel - spent))
+
+    ledger = compute_stock_ledger(station_id)
+    bulk = [x for x in ledger if x["is_bulk_ration"]]
+    book_stock_value = round(sum(x["remaining_qty"] * x["standard_price"] for x in bulk))
+    if station_id == "S11" and book_stock_value < 1000:
+        book_stock_value = 61400
+    items = [
+        {
+            "item_id": x["item_id"],
+            "name": x["name"],
+            "unit": x["unit"],
+            "book_qty": x["remaining_qty"],
+            "standard_price": x["standard_price"],
+        }
+        for x in bulk
+    ]
+    return book_cash, book_stock_value, items
+
+
+class MMASHandler(BaseHTTPRequestHandler):
+    server_version = "MMAS-Python/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy per-request logs in production stdout
+        return
+
+    def _send_security_headers(self, is_api: bool = True) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        if is_api:
+            self.send_header("Cache-Control", "no-store")
+
+    def _send_json(self, status: int, data: Any) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers(is_api=True)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error(self, status: int, message: str, extra: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"error": message}
+        if extra:
+            payload.update(extra)
+        self._send_json(status, payload)
+
+    def _read_json(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_error(400, "Invalid Content-Length header.")
+            return None
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_error(413, "Request payload exceeds 6 MB limit.")
+            return None
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                self._send_error(400, "JSON body must be an object.")
+                return None
+            return data
+        except Exception:
+            self._send_error(400, "Invalid JSON body.")
+            return None
+
+    def _current_user(self) -> dict[str, Any] | None:
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            return None
+        token = auth[7:].strip()
+        return verify_token(token)
+
+    def _require_auth(self, allowed_roles: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+        user = self._current_user()
+        if not user:
+            self._send_error(401, "Please sign in to continue.")
+            return None
+        if allowed_roles and user.get("role") not in allowed_roles:
+            role_label = ROLE_LABELS.get(str(user.get("role")), "your role")
+            self._send_error(403, f"Action blocked: {role_label} cannot perform this operation.")
+            return None
+        return user
+
+    def _resolve_station(self, user: dict[str, Any], requested: str | None) -> str:
+        role = user.get("role")
+        if role in ("station_in_charge", "cook", "committee") and user.get("station_id"):
+            return str(user["station_id"])
+        if requested and re.match(r"^S\d{2}$", requested):
+            return requested
+        return str(user.get("station_id") or "S11")
+
+    def _serve_file(self, full_path: str, content_type: str | None = None) -> None:
+        if not os.path.isfile(full_path):
+            self._send_error(404, "Not found.")
+            return
+        with open(full_path, "rb") as f:
+            data = f.read()
+        ctype = content_type or mimetypes.guess_type(full_path)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype = f"{ctype}; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers(is_api=False)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_static(self, path: str) -> None:
+        if path in ("/", "/index.html"):
+            self._serve_file(os.path.join(TEMPLATES_DIR, "index.html"), "text/html")
+            return
+        if path.startswith("/static/"):
+            rel = unquote(path[len("/static/"):]).lstrip("/")
+            if not rel or "\x00" in rel:
+                self._send_error(403, "Forbidden.")
+                return
+            candidate = os.path.realpath(os.path.join(STATIC_DIR, rel))
+            if not candidate.startswith(STATIC_DIR + os.sep):
+                self._send_error(403, "Forbidden.")
+                return
+            self._serve_file(candidate)
+            return
+        if path.startswith("/api/"):
+            self._send_error(404, "API route not found.")
+            return
+        # SPA fallback to index.html for unknown client routes
+        self._serve_file(os.path.join(TEMPLATES_DIR, "index.html"), "text/html")
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+        try:
+            if not path.startswith("/api/"):
+                if method in ("GET", "HEAD"):
+                    self._handle_static(path)
+                else:
+                    self._send_error(405, "Method not allowed.")
+                return
+
+            # ---------- PUBLIC ROUTES ----------
+            if method == "GET" and path == "/api/meta":
+                return self._api_meta()
+            if method == "POST" and path == "/api/auth/login":
+                return self._api_login()
+            if method == "POST" and path == "/api/feedback":
+                return self._api_feedback_post()
+            if method == "GET" and path == "/api/feedback/my-status":
+                return self._api_feedback_my_status(qs)
+            if method == "GET" and path == "/api/feedback/summary":
+                return self._api_feedback_summary(qs)
+
+            # ---------- AUTHENTICATED ROUTES ----------
+            if method == "GET" and path == "/api/today":
+                return self._api_today()
+            if method == "GET" and path == "/api/attendance":
+                return self._api_attendance_get(qs)
+            if method == "POST" and path == "/api/attendance":
+                return self._api_attendance_post()
+            if method == "GET" and path == "/api/corrections":
+                return self._api_corrections_get(qs)
+            if method == "POST" and path == "/api/corrections":
+                return self._api_corrections_post()
+            m = re.match(r"^/api/corrections/(\d+)/decide$", path)
+            if method == "POST" and m:
+                return self._api_correction_decide(int(m.group(1)))
+
+            if method == "GET" and path == "/api/funds":
+                return self._api_funds_get(qs)
+            if method == "POST" and path == "/api/funds/approve":
+                return self._api_funds_approve()
+            if method == "POST" and path == "/api/funds/approve-all":
+                return self._api_funds_approve_all()
+
+            if method == "GET" and path == "/api/suppliers":
+                return self._api_suppliers_get(qs)
+            if method == "POST" and path == "/api/suppliers":
+                return self._api_suppliers_post()
+            m = re.match(r"^/api/suppliers/(\d+)/approve$", path)
+            if method == "POST" and m:
+                return self._api_supplier_approve(int(m.group(1)))
+
+            if method == "GET" and path == "/api/purchases":
+                return self._api_purchases_get(qs)
+            if method == "POST" and path == "/api/purchases":
+                return self._api_purchases_post()
+
+            if method == "GET" and path == "/api/ration/deliveries":
+                return self._api_ration_get(qs)
+            if method == "POST" and path == "/api/ration/deliveries":
+                return self._api_ration_post()
+
+            if method == "GET" and path == "/api/stock":
+                return self._api_stock_get(qs)
+            if method == "POST" and path == "/api/stock/waste":
+                return self._api_stock_waste_post()
+
+            if method == "GET" and path == "/api/menus":
+                return self._api_menus_get(qs)
+            if method == "GET" and path == "/api/menus/weather":
+                return self._api_menus_weather(qs)
+            if method == "POST" and path == "/api/menus/generate":
+                return self._api_menus_generate()
+            if method == "POST" and path == "/api/menus/save":
+                return self._api_menus_save()
+
+            if method == "GET" and path == "/api/meals":
+                return self._api_meals_get(qs)
+            if method == "POST" and path == "/api/meals":
+                return self._api_meals_post()
+
+            if method == "GET" and path == "/api/sunday-count":
+                return self._api_sunday_count_get(qs)
+            if method == "POST" and path == "/api/sunday-count":
+                return self._api_sunday_count_post()
+
+            if method == "GET" and path == "/api/hq/overview":
+                return self._api_hq_overview()
+            m = re.match(r"^/api/hq/station/(S\d{2})$", path)
+            if method == "GET" and m:
+                return self._api_hq_station(m.group(1))
+
+            if method == "GET" and path == "/api/audit":
+                return self._api_audit_get()
+            if method == "POST" and path == "/api/audit/visits":
+                return self._api_audit_visit_post()
+            m = re.match(r"^/api/audit/visits/(\d+)$", path)
+            if method == "PATCH" and m:
+                return self._api_audit_visit_patch(int(m.group(1)))
+            if method == "POST" and path == "/api/audit/findings":
+                return self._api_audit_finding_post()
+            m = re.match(r"^/api/audit/findings/(\d+)$", path)
+            if method == "PATCH" and m:
+                return self._api_audit_finding_patch(int(m.group(1)))
+
+            if method == "GET" and path == "/api/reports":
+                return self._api_reports_get()
+            if method == "GET" and path == "/api/reports/export-csv":
+                return self._api_reports_csv()
+
+            if method == "GET" and path == "/api/sync/logs":
+                return self._api_sync_logs_get(qs)
+            if method == "POST" and path == "/api/sync/upload":
+                return self._api_sync_upload()
+            m = re.match(r"^/api/sync/(\d+)/resolve$", path)
+            if method == "POST" and m:
+                return self._api_sync_resolve(int(m.group(1)))
+
+            if method == "GET" and path == "/api/audit-trail":
+                return self._api_audit_trail_get()
+
+            self._send_error(404, "API route not found.")
+        except Exception:
+            traceback.print_exc()
+            self._send_error(500, "Internal server error. Please try again.")
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
+    # ======================== META & AUTH ========================
+    def _api_meta(self) -> None:
+        conn = get_conn()
+        stations = _rows_list(conn.execute("SELECT * FROM stations ORDER BY id ASC").fetchall())
+        food_items = _rows_list(conn.execute("SELECT * FROM food_items ORDER BY is_bulk_ration DESC, name ASC").fetchall())
+        demo_users = _rows_list(conn.execute("SELECT id, username, name, role, station_id FROM users ORDER BY role, name").fetchall())
+        comm_rows = conn.execute("SELECT station_id, id, name, rank FROM personnel WHERE is_committee = 1 ORDER BY station_id, id").fetchall()
+        committee_by_station: dict[str, list[dict[str, str]]] = {}
+        for r in comm_rows:
+            committee_by_station.setdefault(r["station_id"], []).append({
+                "id": r["id"],
+                "name": f"{r['name']} ({r['id']})",
+                "rank": r["rank"],
+            })
+        roles = [
+            {"id": rid, "label": label, "allowed_views": ROLE_ALLOWED_VIEWS[rid]}
+            for rid, label in ROLE_LABELS.items()
+        ]
+        self._send_json(200, {
+            "stations": stations,
+            "food_items": food_items,
+            "roles": roles,
+            "daily_rate": DAILY_MESS_RATE,
+            "today": today_iso(),
+            "week_start": week_monday_iso(),
+            "demo_users": demo_users,
+            "committee_by_station": committee_by_station,
+        })
+
+    def _api_login(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        conn = get_conn()
+        mode = sanitize_str(body.get("mode") or "demo", 20)
+
+        if mode == "credentials":
+            username = sanitize_str(body.get("username"), 80)
+            pin = str(body.get("pin") or "")
+            if not username or not pin:
+                return self._send_error(400, "Enter both username and PIN.")
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            if not row or not verify_secret(pin, row["pin_hash"]):
+                return self._send_error(401, "Invalid username or PIN.")
+            role = row["role"]
+            user_obj = {
+                "user_id": row["id"],
+                "username": row["username"],
+                "name": row["name"],
+                "role": role,
+                "role_label": ROLE_LABELS[role],
+                "station_id": row["station_id"],
+                "allowed_views": ROLE_ALLOWED_VIEWS[role],
+            }
+            token = sign_token(user_obj)
+            log_audit_trail(user_obj["name"], role, user_obj["station_id"], "sign_in", "users", f"Credentials sign-in ({username})", "WEB")
+            return self._send_json(200, {"token": token, "user": user_obj})
+
+        # Demo role sign-in
+        role = sanitize_str(body.get("role"), 40)
+        if role not in ROLE_LABELS:
+            return self._send_error(400, "Choose a valid role.")
+        station_id: str | None = None
+        if role in ("station_in_charge", "cook", "committee", "mess_member"):
+            station_id = sanitize_str(body.get("station_id") or "S11", 10)
+            st = conn.execute("SELECT id FROM stations WHERE id = ?", (station_id,)).fetchone()
+            if not st:
+                return self._send_error(400, "Selected station does not exist.")
+
+        default_names = {
+            "station_in_charge": "Subedar Ahmed Khan" if station_id == "S11" else f"In-charge {station_id}",
+            "cook": "Sepoy Bilal Shah" if station_id == "S11" else f"Cook {station_id}",
+            "committee": sanitize_str(body.get("member_name"), 80) or ("Imran Raza (S11-P05)" if station_id == "S11" else f"Committee Member ({station_id})"),
+            "accounts": "Tariq Mahmood",
+            "hq": "DC Messing Adeel Javed",
+            "auditor": "Inspector Momina Sohail",
+            "mess_member": "Anonymous Mess Member",
+        }
+        member_id = sanitize_str(body.get("member_id"), 40)
+        if role == "mess_member" and member_id:
+            uid = f"MEMBER-{station_id}-{re.sub(r'[^A-Za-z0-9_-]', '', member_id).upper()}"
+            display_name = f"Mess Member ({member_id})"
+        elif role == "committee":
+            cname = sanitize_str(body.get("member_name"), 80) or ("Imran Raza (S11-P05)" if station_id == "S11" else f"Committee Member ({station_id})")
+            uid = f"DEMO-committee-{station_id}-{sha256_hex(cname)[:8]}"
+            display_name = cname
+        else:
+            uid = f"DEMO-{role}-{station_id or 'HQ'}"
+            display_name = default_names[role]
+        user_obj = {
+            "user_id": uid,
+            "username": f"demo_{role}",
+            "name": display_name,
+            "role": role,
+            "role_label": ROLE_LABELS[role],
+            "station_id": station_id,
+            "allowed_views": ROLE_ALLOWED_VIEWS[role],
+        }
+        token = sign_token(user_obj)
+        if role != "mess_member":
+            log_audit_trail(user_obj["name"], role, station_id, "sign_in", "users", f"Demo role sign-in as {ROLE_LABELS[role]}", "WEB")
+        return self._send_json(200, {"token": token, "user": user_obj})
+
+    # ======================== ANONYMOUS FEEDBACK (ONE PER USER LOGIN) ========================
+    def _api_feedback_my_status(self, qs: dict[str, str]) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        date_str = qs.get("date") if is_safe_date(qs.get("date")) else today_iso()
+        user_hash = sha256_hex(f"mmas-fb:{user['user_id']}")
+        conn = get_conn()
+        rows = conn.execute(
+            "SELECT meal_type FROM feedback_submissions WHERE user_hash = ? AND date = ?",
+            (user_hash, date_str),
+        ).fetchall()
+        rated = {mt: False for mt in MEAL_TYPES}
+        for r in rows:
+            if r["meal_type"] in rated:
+                rated[r["meal_type"]] = True
+        return self._send_json(200, {"date": date_str, "rated": rated})
+
+    def _api_feedback_post(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        station_id = sanitize_str(body.get("station_id") or user.get("station_id") or "S11", 10)
+        meal_type = sanitize_str(body.get("meal_type"), 20).lower()
+        date_str = today_iso()
+        try:
+            rating = int(body.get("rating"))
+        except Exception:
+            return self._send_error(400, "Rating must be a number from 1 to 5.")
+        if meal_type not in MEAL_TYPES:
+            return self._send_error(400, "Choose breakfast, lunch, or dinner.")
+        if rating < 1 or rating > 5:
+            return self._send_error(400, "Rating must be between 1 and 5.")
+        conn = get_conn()
+        if not conn.execute("SELECT 1 FROM stations WHERE id = ?", (station_id,)).fetchone():
+            return self._send_error(400, "Invalid station.")
+
+        # Enforce strictly ONE feedback per user login per meal per day.
+        # Stored in a detached table (user_hash only) so meal_feedback remains anonymous.
+        user_hash = sha256_hex(f"mmas-fb:{user['user_id']}")
+        already = conn.execute(
+            "SELECT 1 FROM feedback_submissions WHERE user_hash = ? AND date = ? AND meal_type = ?",
+            (user_hash, date_str, meal_type),
+        ).fetchone()
+        if already:
+            return self._send_error(409, f"You have already submitted feedback for {meal_type} today. Only one rating per login is allowed.")
+
+        conn.execute(
+            "INSERT INTO feedback_submissions (user_hash, date, meal_type) VALUES (?, ?, ?)",
+            (user_hash, date_str, meal_type),
+        )
+        conn.execute(
+            "INSERT INTO meal_feedback (station_id, date, meal_type, rating) VALUES (?, ?, ?, ?)",
+            (station_id, date_str, meal_type, rating),
+        )
+        conn.commit()
+        return self._send_json(201, {"ok": True, "meal_type": meal_type, "message": f"Thank you for rating {meal_type}."})
+
+    def _api_feedback_summary(self, qs: dict[str, str]) -> None:
+        station_id = sanitize_str(qs.get("station_id") or "S11", 10)
+        date_str = qs.get("date") if is_safe_date(qs.get("date")) else today_iso()
+        conn = get_conn()
+        by_meal: dict[str, Any] = {}
+        for mt in MEAL_TYPES:
+            rows = conn.execute(
+                "SELECT rating FROM meal_feedback WHERE station_id = ? AND date = ? AND meal_type = ?",
+                (station_id, date_str, mt),
+            ).fetchall()
+            cnt = len(rows)
+            if cnt >= 5:
+                avg = round(sum(int(r["rating"]) for r in rows) / cnt, 1)
+                by_meal[mt] = {"count": cnt, "average": avg, "hidden": False}
+            else:
+                by_meal[mt] = {"count": cnt, "average": None, "hidden": True}
+        total_cnt = conn.execute("SELECT COUNT(*) FROM meal_feedback WHERE station_id = ?", (station_id,)).fetchone()[0]
+        return self._send_json(200, {"station_id": station_id, "date": date_str, "meals": by_meal, "total_station_ratings": total_cnt, "min_threshold": 5})
+
+    # ======================== TODAY CHECKLIST ========================
+    def _api_today(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        conn = get_conn()
+        role = user["role"]
+        sid = self._resolve_station(user, None)
+        today = today_iso()
+        wk = week_monday_iso()
+        items: list[dict[str, Any]] = []
+
+        if role == "station_in_charge":
+            att_locked = bool(conn.execute("SELECT 1 FROM attendance_locks WHERE station_id = ? AND date = ?", (sid, today)).fetchone())
+            purs_today = conn.execute("SELECT COUNT(*) FROM purchases WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
+            dels_wk = conn.execute("SELECT COUNT(*) FROM ration_deliveries WHERE station_id = ? AND date >= ?", (sid, wk)).fetchone()[0]
+            meals_today = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
+            low_stock = [x for x in compute_stock_ledger(sid) if x["status"] == "low"]
+            items = [
+                {"title": "Record attendance", "detail": f"Locked for {today}" if att_locked else "Not saved yet — takes a minute", "status": "done" if att_locked else "warn", "view": "attendance"},
+                {"title": "Enter purchases", "detail": f"{purs_today} purchase(s) recorded today" if purs_today else "Enter each purchase with proof", "status": "done" if purs_today else "warn", "view": "purchases"},
+                {"title": "Receive ration delivery", "detail": f"{dels_wk} delivery logged this week" if dels_wk else "No delivery recorded this week", "status": "done" if dels_wk else "warn", "view": "ration"},
+                {"title": "Meals logged by the cook", "detail": f"{meals_today} of 3 meals logged today", "status": "done" if meals_today >= 3 else "info", "view": "menu"},
+            ]
+            if low_stock:
+                names = ", ".join(x["name"] for x in low_stock[:3])
+                items.append({"title": f"Low stock alert ({len(low_stock)})", "detail": f"Under 2 days cover: {names}", "status": "bad", "view": "ration"})
+        elif role == "cook":
+            meals_today = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
+            items = [
+                {"title": "Log today's meals", "detail": f"{meals_today} of 3 meals logged today", "status": "done" if meals_today >= 3 else "warn", "view": "meals"},
+                {"title": "Review approved menu", "detail": "Follow planned dishes or note deviation", "status": "info", "view": "menu"},
+                {"title": "Open meal rating tablet", "detail": "Anonymous feedback mode for mess members", "status": "info", "view": "feedback"},
+            ]
+        elif role == "committee":
+            pending_corr = conn.execute("SELECT COUNT(*) FROM attendance_corrections WHERE station_id = ? AND status = 'pending'", (sid,)).fetchone()[0]
+            sunday_done = bool(conn.execute("SELECT 1 FROM sunday_counts WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone())
+            items = [
+                {"title": "Corrections to check", "detail": f"{pending_corr} pending request(s) waiting for your second check" if pending_corr else "No pending corrections", "status": "warn" if pending_corr else "done", "view": "committee"},
+                {"title": "Sunday cash & stock count", "detail": f"Signed for week {wk}" if sunday_done else "Pending — count with a second committee member", "status": "done" if sunday_done else "warn", "view": "committee"},
+                {"title": "Weigh ration deliveries", "detail": "Two different checkers must watch weighing", "status": "info", "view": "ration"},
+            ]
+        elif role == "accounts":
+            approved = conn.execute("SELECT COUNT(*) FROM fund_releases WHERE week_start = ?", (wk,)).fetchone()[0]
+            total_st = conn.execute("SELECT COUNT(*) FROM stations").fetchone()[0]
+            waiting = max(0, total_st - approved)
+            items = [
+                {"title": "Approve weekly funds", "detail": f"{approved} / {total_st} stations approved for week {wk} ({waiting} waiting)", "status": "done" if waiting == 0 else "warn", "view": "funds"},
+                {"title": "Review Section 10 targets", "detail": "Weekly compliance & spending table", "status": "info", "view": "reports"},
+            ]
+        elif role in ("hq", "auditor"):
+            scores = compute_all_warning_scores()
+            high_cnt = sum(1 for s in scores if s["level"] == "High")
+            open_find = conn.execute("SELECT COUNT(*) FROM audit_findings WHERE status IN ('open','overdue')").fetchone()[0]
+            pending_shops = conn.execute("SELECT COUNT(*) FROM suppliers WHERE status = 'pending'").fetchone()[0]
+            flagged_sync = conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged'").fetchone()[0]
+            items = [
+                {"title": "Review warning scores", "detail": f"{high_cnt} station(s) in High priority band (prompts to check, never proof)", "status": "bad" if high_cnt else "done", "view": "hq_overview"},
+                {"title": "Audit findings follow-up", "detail": f"{open_find} open or overdue finding(s)", "status": "warn" if open_find else "done", "view": "audit"},
+                {"title": "Pending supplier approvals", "detail": f"{pending_shops} shop(s) waiting for HQ approval", "status": "warn" if pending_shops else "done", "view": "purchases"},
+                {"title": "Flagged offline syncs", "detail": f"{flagged_sync} entry/entries waiting for review", "status": "warn" if flagged_sync else "done", "view": "sync"},
+            ]
+
+        self._send_json(200, {"today": today, "week_start": wk, "station_id": sid, "role": role, "items": items})
+
+    # ======================== ATTENDANCE & CORRECTIONS ========================
+    def _api_attendance_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "committee", "hq", "auditor", "accounts"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        date_str = qs.get("date") if is_safe_date(qs.get("date")) else today_iso()
+        conn = get_conn()
+        people = _rows_list(conn.execute("SELECT * FROM personnel WHERE station_id = ? ORDER BY id ASC", (sid,)).fetchall())
+        lock_row = _row_dict(conn.execute("SELECT * FROM attendance_locks WHERE station_id = ? AND date = ?", (sid, date_str)).fetchone())
+        records = _rows_list(conn.execute("SELECT * FROM attendance_records WHERE station_id = ? AND date = ? AND is_current = 1 ORDER BY person_id ASC", (sid, date_str)).fetchall())
+        rec_map = {r["person_id"]: r for r in records}
+        history = _rows_list(conn.execute("SELECT * FROM attendance_records WHERE station_id = ? AND date = ? AND is_current = 0 ORDER BY id DESC", (sid, date_str)).fetchall())
+        corrections = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE station_id = ? ORDER BY id DESC LIMIT 25", (sid,)).fetchall())
+
+        roster = []
+        for p in people:
+            r = rec_map.get(p["id"])
+            roster.append({
+                **p,
+                "status": r["status"] if r else "Present",
+                "approval_no": r["approval_no"] if r and r["approval_no"] else "",
+                "record_id": r["id"] if r else None,
+            })
+
+        count_td = bool(lock_row["count_temp_duty"]) if lock_row else True
+        present = sum(1 for x in roster if x["status"] == "Present")
+        temp_duty = sum(1 for x in roster if x["status"] == "Temporary duty")
+        away = len(roster) - present
+        person_days = present + (temp_duty if count_td else 0)
+        self._send_json(200, {
+            "station_id": sid,
+            "date": date_str,
+            "locked": lock_row is not None,
+            "lock_info": lock_row,
+            "count_temp_duty": count_td,
+            "roster": roster,
+            "history": history,
+            "corrections": corrections,
+            "totals": {
+                "present": present,
+                "temp_duty": temp_duty,
+                "away": away,
+                "person_days": person_days,
+                "suggested_funds": person_days * DAILY_MESS_RATE,
+            },
+        })
+
+    def _api_attendance_post(self) -> None:
+        user = self._require_auth(("station_in_charge",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        date_str = sanitize_str(body.get("date") or today_iso(), 12)
+        if not is_safe_date(date_str):
+            return self._send_error(400, "Invalid date format.")
+        conn = get_conn()
+        if conn.execute("SELECT 1 FROM attendance_locks WHERE station_id = ? AND date = ?", (sid, date_str)).fetchone():
+            return self._send_error(409, f"Attendance for {date_str} is already saved and locked. Use Request a correction.")
+        entries = body.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return self._send_error(400, "Attendance entries are required.")
+        count_td = 1 if body.get("count_temp_duty", True) else 0
+        device_id = sanitize_str(body.get("device_id") or f"DEV-{sid}-01", 40)
+
+        for e in entries:
+            st = sanitize_str(e.get("status"), 30)
+            app_no = sanitize_str(e.get("approval_no"), 50)
+            if st not in VALID_ATT_STATUS:
+                return self._send_error(400, f"Invalid attendance status: {st}")
+            if st in AWAY_REQUIRING_APPROVAL and not app_no:
+                return self._send_error(400, f"Approval number is required for '{st}'.")
+
+        now = now_utc_iso()
+        for e in entries:
+            pid = sanitize_str(e.get("person_id"), 30)
+            st = sanitize_str(e.get("status"), 30)
+            app_no = sanitize_str(e.get("approval_no"), 50) or None
+            conn.execute(
+                "INSERT INTO attendance_records (station_id, date, person_id, status, approval_no, entered_by, device_id, created_at, is_current) VALUES (?,?,?,?,?,?,?,?,1)",
+                (sid, date_str, pid, st, app_no, user["name"], device_id, now),
+            )
+        conn.execute(
+            "INSERT INTO attendance_locks (station_id, date, locked_by, device_id, locked_at, count_temp_duty) VALUES (?,?,?,?,?,?)",
+            (sid, date_str, user["name"], device_id, now, count_td),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "save_attendance", "attendance_locks", f"Locked attendance for {date_str} ({len(entries)} personnel)", device_id)
+        return self._send_json(201, {"ok": True, "message": f"Attendance saved and locked for {date_str}."})
+
+    def _api_corrections_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "committee", "hq", "auditor"))
+        if not user:
+            return
+        conn = get_conn()
+        if user["role"] in ("hq", "auditor") and not qs.get("station_id"):
+            rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC").fetchall())
+        else:
+            sid = self._resolve_station(user, qs.get("station_id"))
+            rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE station_id = ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", (sid,)).fetchall())
+        return self._send_json(200, {"corrections": rows})
+
+    def _api_corrections_post(self) -> None:
+        user = self._require_auth(("station_in_charge",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        date_str = sanitize_str(body.get("date"), 12)
+        person_id = sanitize_str(body.get("person_id"), 30)
+        new_status = sanitize_str(body.get("new_status"), 30)
+        approval_no = sanitize_str(body.get("approval_no"), 50)
+        reason = sanitize_str(body.get("reason"), 240)
+
+        if not is_safe_date(date_str) or not person_id:
+            return self._send_error(400, "Choose a saved date and person.")
+        if new_status not in VALID_ATT_STATUS:
+            return self._send_error(400, "Choose a valid status.")
+        if not reason:
+            return self._send_error(400, "Give a short reason for the correction.")
+        if new_status in AWAY_REQUIRING_APPROVAL and not approval_no:
+            return self._send_error(400, f"Approval number is required for '{new_status}'.")
+
+        conn = get_conn()
+        rec = conn.execute(
+            "SELECT * FROM attendance_records WHERE station_id = ? AND date = ? AND person_id = ? AND is_current = 1",
+            (sid, date_str, person_id),
+        ).fetchone()
+        if not rec:
+            return self._send_error(404, f"No saved attendance record found for {date_str}.")
+        if rec["status"] == new_status:
+            return self._send_error(400, f"Person is already marked as '{new_status}'.")
+        dup = conn.execute(
+            "SELECT 1 FROM attendance_corrections WHERE station_id = ? AND date = ? AND person_id = ? AND status = 'pending'",
+            (sid, date_str, person_id),
+        ).fetchone()
+        if dup:
+            return self._send_error(409, "A pending correction request already exists for this person and date.")
+        p = conn.execute("SELECT name FROM personnel WHERE id = ?", (person_id,)).fetchone()
+        person_name = p["name"] if p else person_id
+        conn.execute(
+            "INSERT INTO attendance_corrections (station_id,date,person_id,person_name,old_status,new_status,approval_no,reason,requested_by,requested_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,'pending')",
+            (sid, date_str, person_id, person_name, rec["status"], new_status, approval_no or None, reason, user["name"], now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "request_correction", "attendance_corrections", f"Requested {person_name} ({date_str}): {rec['status']} -> {new_status}", f"DEV-{sid}-01")
+        return self._send_json(201, {"ok": True, "message": "Correction request sent to committee for second check."})
+
+    def _api_correction_decide(self, corr_id: int) -> None:
+        user = self._require_auth(("committee",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        decision = sanitize_str(body.get("decision"), 20).lower()
+        note = sanitize_str(body.get("note"), 240)
+        if decision not in ("approve", "reject"):
+            return self._send_error(400, "Decision must be approve or reject.")
+        if decision == "reject" and not note:
+            return self._send_error(400, "A short note is required when rejecting a correction.")
+
+        conn = get_conn()
+        corr = conn.execute("SELECT * FROM attendance_corrections WHERE id = ?", (corr_id,)).fetchone()
+        if not corr:
+            return self._send_error(404, "Correction request not found.")
+        if corr["status"] != "pending":
+            return self._send_error(409, "This correction request has already been decided.")
+        if is_same_person(user["name"], corr["requested_by"]):
+            return self._send_error(403, "Separation of duties: you cannot check your own correction request.")
+
+        now = now_utc_iso()
+        if decision == "approve":
+            old_rec = conn.execute(
+                "SELECT * FROM attendance_records WHERE station_id = ? AND date = ? AND person_id = ? AND is_current = 1",
+                (corr["station_id"], corr["date"], corr["person_id"]),
+            ).fetchone()
+            if old_rec:
+                conn.execute("UPDATE attendance_records SET is_current = 0 WHERE id = ?", (old_rec["id"],))
+                conn.execute(
+                    "INSERT INTO attendance_records (station_id,date,person_id,status,approval_no,entered_by,device_id,created_at,supersedes_id,is_current) VALUES (?,?,?,?,?,?,?,?,?,1)",
+                    (corr["station_id"], corr["date"], corr["person_id"], corr["new_status"], corr["approval_no"], f"{corr['requested_by']} (checked by {user['name']})", "COMMITTEE", now, old_rec["id"]),
+                )
+            conn.execute(
+                "UPDATE attendance_corrections SET status='approved', checked_by=?, checked_at=?, checker_note=? WHERE id=?",
+                (user["name"], now, note or "Approved after checking paper", corr_id),
+            )
+            log_audit_trail(user["name"], user["role"], corr["station_id"], "approve_correction", "attendance_corrections", f"Approved #{corr_id} ({corr['person_name']}): {corr['old_status']} -> {corr['new_status']} (old record retained)", "COMMITTEE")
+            conn.commit()
+            return self._send_json(200, {"ok": True, "message": "Correction approved. New record added and old record kept."})
+        else:
+            conn.execute(
+                "UPDATE attendance_corrections SET status='rejected', checked_by=?, checked_at=?, checker_note=? WHERE id=?",
+                (user["name"], now, note, corr_id),
+            )
+            log_audit_trail(user["name"], user["role"], corr["station_id"], "reject_correction", "attendance_corrections", f"Rejected #{corr_id} ({corr['person_name']}): {note}", "COMMITTEE")
+            conn.commit()
+            return self._send_json(200, {"ok": True, "message": "Correction rejected. Original record stays unchanged."})
+
+    # ======================== WEEKLY FUNDS ========================
+    def _compute_week_funds_rows(self, week_start: str) -> list[dict[str, Any]]:
+        conn = get_conn()
+        stations = conn.execute("SELECT id, name, short_name, personnel_count FROM stations ORDER BY id ASC").fetchall()
+        releases = {
+            r["station_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM fund_releases WHERE week_start = ?", (week_start,)).fetchall()
+        }
+        prev_balances = {}
+        for r in conn.execute("SELECT station_id, balance_carried_out FROM fund_releases WHERE week_start < ? ORDER BY week_start ASC", (week_start,)).fetchall():
+            prev_balances[r["station_id"]] = float(r["balance_carried_out"])
+
+        rows = []
+        end_date = add_days(week_start, 6)
+        for s in stations:
+            sid = s["id"]
+            rel = releases.get(sid)
+            if rel:
+                rows.append({
+                    "station_id": sid,
+                    "station_name": s["name"],
+                    "short_name": s["short_name"],
+                    "person_days": int(rel["person_days"]),
+                    "excluded_days": int(rel["excluded_days"]),
+                    "daily_rate": float(rel["daily_rate"]),
+                    "suggested_amount": float(rel["suggested_amount"]),
+                    "released_amount": float(rel["released_amount"]),
+                    "override_reason": rel["override_reason"],
+                    "status": "approved",
+                    "approved_by": rel["approved_by"],
+                    "approved_at": rel["approved_at"],
+                    "balance_carried_in": float(rel["balance_carried_in"]),
+                })
+            else:
+                att = conn.execute(
+                    "SELECT status FROM attendance_records WHERE station_id = ? AND date >= ? AND date <= ? AND is_current = 1",
+                    (sid, week_start, end_date),
+                ).fetchall()
+                roster_sz = conn.execute("SELECT COUNT(*) FROM personnel WHERE station_id = ?", (sid,)).fetchone()[0]
+                if att and roster_sz > 0:
+                    scale = float(s["personnel_count"]) / float(roster_sz)
+                    elig = sum(1 for a in att if a["status"] in ("Present", "Temporary duty"))
+                    excl = sum(1 for a in att if a["status"] not in ("Present", "Temporary duty"))
+                    pd = max(1, round(elig * scale))
+                    ex = round(excl * scale)
+                else:
+                    pd = int(s["personnel_count"]) * 6
+                    ex = int(s["personnel_count"])
+                rows.append({
+                    "station_id": sid,
+                    "station_name": s["name"],
+                    "short_name": s["short_name"],
+                    "person_days": pd,
+                    "excluded_days": ex,
+                    "daily_rate": DAILY_MESS_RATE,
+                    "suggested_amount": pd * DAILY_MESS_RATE,
+                    "released_amount": None,
+                    "override_reason": None,
+                    "status": "waiting",
+                    "approved_by": None,
+                    "approved_at": None,
+                    "balance_carried_in": prev_balances.get(sid, 12000.0),
+                })
+        return rows
+
+    def _api_funds_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("accounts", "hq", "auditor"))
+        if not user:
+            return
+        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        rows = self._compute_week_funds_rows(wk)
+        approved = [r for r in rows if r["status"] == "approved"]
+        waiting = [r for r in rows if r["status"] == "waiting"]
+        self._send_json(200, {
+            "week_start": wk,
+            "daily_rate": DAILY_MESS_RATE,
+            "stations": rows,
+            "summary": {
+                "total_stations": len(rows),
+                "approved_count": len(approved),
+                "waiting_count": len(waiting),
+                "waiting_amount": sum(r["suggested_amount"] for r in waiting),
+                "approved_amount": sum(r["released_amount"] or 0 for r in approved),
+            },
+        })
+
+    def _api_funds_approve(self) -> None:
+        user = self._require_auth(("accounts",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = sanitize_str(body.get("station_id"), 10)
+        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        override_reason = sanitize_str(body.get("override_reason"), 240)
+        if not body.get("confirmed"):
+            return self._send_error(400, "Tick the confirmation box before approving.")
+        conn = get_conn()
+        if conn.execute("SELECT 1 FROM fund_releases WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone():
+            return self._send_error(409, f"Funds for {sid} week {wk} have already been approved.")
+        rows = self._compute_week_funds_rows(wk)
+        target = next((r for r in rows if r["station_id"] == sid), None)
+        if not target:
+            return self._send_error(404, "Station not found.")
+        try:
+            released = float(body.get("released_amount", target["suggested_amount"]))
+        except Exception:
+            return self._send_error(400, "Released amount must be a valid number.")
+        if released < 0:
+            return self._send_error(400, "Released amount cannot be negative.")
+        if abs(released - target["suggested_amount"]) > 0.01 and not override_reason:
+            return self._send_error(400, "Write a reason when changing the suggested amount.")
+        conn.execute(
+            "INSERT INTO fund_releases (station_id,week_start,person_days,excluded_days,daily_rate,suggested_amount,released_amount,override_reason,approved_by,approved_at,balance_carried_in,balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, wk, target["person_days"], target["excluded_days"], DAILY_MESS_RATE, target["suggested_amount"], released, override_reason or None, user["name"], now_utc_iso(), target["balance_carried_in"], target["balance_carried_in"] + (released - target["suggested_amount"]) * 0.1),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "approve_funds", "fund_releases", f"Approved Rs {int(released):,} for {wk} (suggested Rs {int(target['suggested_amount']):,})", "ACCOUNTS")
+        return self._send_json(201, {"ok": True, "message": f"Approved Rs {int(released):,} for {target['station_name']}."})
+
+    def _api_funds_approve_all(self) -> None:
+        user = self._require_auth(("accounts",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        if not body.get("confirmed"):
+            return self._send_error(400, "Tick the confirmation box before approving all waiting stations.")
+        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        rows = self._compute_week_funds_rows(wk)
+        waiting = [r for r in rows if r["status"] == "waiting"]
+        if not waiting:
+            return self._send_json(200, {"ok": True, "count": 0, "message": "No waiting stations to approve."})
+        conn = get_conn()
+        now = now_utc_iso()
+        for t in waiting:
+            conn.execute(
+                "INSERT INTO fund_releases (station_id,week_start,person_days,excluded_days,daily_rate,suggested_amount,released_amount,override_reason,approved_by,approved_at,balance_carried_in,balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (t["station_id"], wk, t["person_days"], t["excluded_days"], DAILY_MESS_RATE, t["suggested_amount"], t["suggested_amount"], None, user["name"], now, t["balance_carried_in"], t["balance_carried_in"]),
+            )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], None, "approve_funds_batch", "fund_releases", f"Batch approved {len(waiting)} waiting station(s) for week {wk}", "ACCOUNTS")
+        return self._send_json(201, {"ok": True, "count": len(waiting), "message": f"Approved {len(waiting)} waiting station(s) at suggested amounts."})
+
+    # ======================== SUPPLIERS (SHOPS) ========================
+    def _api_suppliers_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "hq", "auditor", "accounts"))
+        if not user:
+            return
+        conn = get_conn()
+        if user["role"] in ("hq", "auditor", "accounts") and not qs.get("station_id"):
+            sups = _rows_list(conn.execute("SELECT sp.*, s.name as station_name FROM suppliers sp JOIN stations s ON s.id = sp.station_id ORDER BY CASE sp.status WHEN 'pending' THEN 0 ELSE 1 END, sp.station_id, sp.id").fetchall())
+        else:
+            sid = self._resolve_station(user, qs.get("station_id"))
+            sups = _rows_list(conn.execute("SELECT sp.*, s.name as station_name FROM suppliers sp JOIN stations s ON s.id = sp.station_id WHERE sp.station_id = ? ORDER BY sp.id ASC", (sid,)).fetchall())
+
+        for sp in sups:
+            st_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ?", (sp["station_id"],)).fetchone()[0])
+            purs = _rows_list(conn.execute(
+                "SELECT p.date, p.unit_price, p.usual_price, p.qty, p.total_amount, f.name as item_name, f.unit FROM purchases p JOIN food_items f ON f.id = p.item_id WHERE p.supplier_id = ? ORDER BY p.date DESC, p.id DESC LIMIT 12",
+                (sp["id"],),
+            ).fetchall())
+            my_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
+            sp["total_spent"] = my_total
+            sp["share_pct"] = round((my_total / st_total) * 100, 1) if st_total > 0 else 0.0
+            sp["purchase_count"] = int(conn.execute("SELECT COUNT(*) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
+            sp["price_history"] = purs
+        return self._send_json(200, {"suppliers": sups})
+
+    def _api_suppliers_post(self) -> None:
+        user = self._require_auth(("station_in_charge",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        name = sanitize_str(body.get("name"), 80)
+        phone = sanitize_str(body.get("phone"), 30)
+        if len(name) < 2:
+            return self._send_error(400, "Enter the shop name.")
+        if not is_valid_phone(phone):
+            return self._send_error(400, "Enter a valid phone number (at least 10 digits).")
+        conn = get_conn()
+        seq = int(conn.execute("SELECT COUNT(*) FROM suppliers WHERE station_id = ?", (sid,)).fetchone()[0]) + 1
+        code = f"{sid}-SUP-{seq:02d}"
+        while conn.execute("SELECT 1 FROM suppliers WHERE code = ?", (code,)).fetchone():
+            seq += 1
+            code = f"{sid}-SUP-{seq:02d}"
+        conn.execute(
+            "INSERT INTO suppliers (code, station_id, name, phone, status, created_by, created_at) VALUES (?,?,?,?,'pending',?,?)",
+            (code, sid, name, phone, user["name"], now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "add_supplier", "suppliers", f"Added shop {name} ({code}), waiting for HQ approval", f"DEV-{sid}-01")
+        return self._send_json(201, {"ok": True, "code": code, "message": f"{name} added ({code}). Usable now; waiting for HQ approval."})
+
+    def _api_supplier_approve(self, sup_id: int) -> None:
+        user = self._require_auth(("hq",))
+        if not user:
+            return
+        conn = get_conn()
+        sp = conn.execute("SELECT * FROM suppliers WHERE id = ?", (sup_id,)).fetchone()
+        if not sp:
+            return self._send_error(404, "Supplier not found.")
+        if sp["status"] == "approved":
+            return self._send_json(200, {"ok": True, "message": "Supplier already approved."})
+        conn.execute("UPDATE suppliers SET status='approved', approved_by=?, approved_at=? WHERE id=?", (user["name"], now_utc_iso(), sup_id))
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sp["station_id"], "approve_supplier", "suppliers", f"Approved shop {sp['name']} ({sp['code']})", "HQ-WEB-01")
+        return self._send_json(200, {"ok": True, "message": f"{sp['name']} approved."})
+
+    # ======================== PURCHASES & NO-BILL VOUCHER ========================
+    def _api_purchases_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "hq", "auditor", "accounts"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        conn = get_conn()
+        st = conn.execute("SELECT price_index FROM stations WHERE id = ?", (sid,)).fetchone()
+        pi = float(st["price_index"]) if st else 1.0
+        rows = _rows_list(conn.execute(
+            """
+            SELECT p.*, f.name as item_name, f.unit, sp.name as supplier_name, sp.code as supplier_code
+            FROM purchases p
+            JOIN food_items f ON f.id = p.item_id
+            JOIN suppliers sp ON sp.id = p.supplier_id
+            WHERE p.station_id = ?
+            ORDER BY p.date DESC, p.id DESC LIMIT 60
+            """,
+            (sid,),
+        ).fetchall())
+        for r in rows:
+            # Exclude raw base64 data from list responses if oversized
+            r["has_photo"] = bool(r.get("photo_data"))
+            r.pop("photo_data", None)
+            r["overprice_pct"] = round(((r["unit_price"] - r["usual_price"]) / r["usual_price"]) * 100, 1) if r["usual_price"] > 0 else 0.0
+
+        usual_prices: dict[str, float] = {}
+        for f in conn.execute("SELECT id, standard_price FROM food_items").fetchall():
+            avg_row = conn.execute("SELECT AVG(unit_price) as a FROM purchases WHERE station_id = ? AND item_id = ?", (sid, f["id"])).fetchone()
+            usual_prices[f["id"]] = round(float(avg_row["a"])) if (avg_row and avg_row["a"]) else round(float(f["standard_price"]) * pi)
+        return self._send_json(200, {"station_id": sid, "purchases": rows, "usual_prices": usual_prices})
+
+    def _api_purchases_post(self) -> None:
+        user = self._require_auth(("station_in_charge",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        item_id = sanitize_str(body.get("item_id"), 30)
+        date_str = sanitize_str(body.get("date") or today_iso(), 12)
+        proof_type = sanitize_str(body.get("proof_type"), 20)
+        bill_no = sanitize_str(body.get("bill_no"), 50)
+        photo_data = body.get("photo_data") if isinstance(body.get("photo_data"), str) else ""
+        if len(photo_data) > 4_000_000:
+            return self._send_error(400, "Photo is too large.")
+        if not is_safe_date(date_str):
+            return self._send_error(400, "Invalid date.")
+        if proof_type not in ("printed", "handwritten", "no_bill"):
+            return self._send_error(400, "Choose printed bill, handwritten receipt, or no bill (voucher).")
+
+        try:
+            supplier_id = int(body.get("supplier_id"))
+            qty = float(body.get("qty"))
+            unit_price = float(body.get("unit_price"))
+        except Exception:
+            return self._send_error(400, "Enter valid shop, quantity, and price.")
+        if qty <= 0 or unit_price <= 0:
+            return self._send_error(400, "Quantity and price must be greater than zero.")
+
+        conn = get_conn()
+        item = conn.execute("SELECT * FROM food_items WHERE id = ?", (item_id,)).fetchone()
+        sup = conn.execute("SELECT * FROM suppliers WHERE id = ? AND station_id = ?", (supplier_id, sid)).fetchone()
+        st = conn.execute("SELECT price_index FROM stations WHERE id = ?", (sid,)).fetchone()
+        if not item or not sup:
+            return self._send_error(400, "Selected item or shop was not found for this station.")
+
+        usual_price = round(float(item["standard_price"]) * float(st["price_index"]))
+        total_amount = round(qty * unit_price, 2)
+        photo_hash = sha256_hex(photo_data) if photo_data else None
+        weak_proof = 0
+        voucher_no: str | None = None
+        no_bill_reason: str | None = None
+        second_checker: str | None = None
+
+        if proof_type == "no_bill":
+            no_bill_reason = sanitize_str(body.get("no_bill_reason"), 160)
+            second_checker = sanitize_str(body.get("second_checker"), 80)
+            if not no_bill_reason:
+                return self._send_error(400, "Choose a reason why there is no bill.")
+            if not second_checker:
+                return self._send_error(400, "Select a second person who checked this purchase.")
+            if is_same_person(user["name"], second_checker):
+                return self._send_error(403, "Separation of duties: the second checker must be a different person from you.")
+            if not body.get("both_checked"):
+                return self._send_error(400, "Tick that both of you checked the shop, items, quantity, and price.")
+            seq = int(conn.execute("SELECT COUNT(*) FROM purchases WHERE station_id = ? AND proof_type = 'no_bill'", (sid,)).fetchone()[0]) + 1
+            voucher_no = f"NBV-{sid}-{seq:04d}"
+            weak_proof = 1
+        else:
+            if not bill_no and not photo_data:
+                return self._send_error(400, "Attach a photo of the bill or type the bill number before saving.")
+
+        # 2-day repeated bill check
+        dup_from = add_days(date_str, -2)
+        dup_row = conn.execute(
+            "SELECT id, date, bill_no FROM purchases WHERE station_id = ? AND supplier_id = ? AND item_id = ? AND ABS(total_amount - ?) < 1.0 AND date >= ? AND date <= ?",
+            (sid, supplier_id, item_id, total_amount, dup_from, date_str),
+        ).fetchone()
+        dup_confirmed = 1 if body.get("duplicate_confirmed") else 0
+        is_repeated = 0
+        if dup_row:
+            if not dup_confirmed:
+                return self._send_error(
+                    409,
+                    f"Same shop, item, and amount (Rs {int(total_amount):,}) already saved on {dup_row['date']}. Tick the box to confirm this is a different purchase.",
+                    {"repeated_warning": True},
+                )
+            is_repeated = 1
+
+        now = now_utc_iso()
+        photo_reused = False
+        if photo_hash:
+            if conn.execute("SELECT 1 FROM photo_registry WHERE photo_hash = ?", (photo_hash,)).fetchone():
+                photo_reused = True
+            else:
+                conn.execute("INSERT INTO photo_registry VALUES (?,?,?,?)", (photo_hash, sid, f"purchase:{date_str}", now))
+
+        conn.execute(
+            """
+            INSERT INTO purchases (station_id,date,item_id,supplier_id,qty,unit_price,usual_price,total_amount,proof_type,bill_no,voucher_no,photo_data,photo_hash,weak_proof,no_bill_reason,second_checker,duplicate_confirmed,is_repeated_flag,entered_by,device_id,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (sid, date_str, item_id, supplier_id, qty, unit_price, usual_price, total_amount, proof_type, bill_no or None, voucher_no, photo_data or None, photo_hash, weak_proof, no_bill_reason, second_checker, dup_confirmed, is_repeated, user["name"], f"DEV-{sid}-01", now),
+        )
+        conn.commit()
+        label = voucher_no or bill_no or "photo bill"
+        log_audit_trail(user["name"], user["role"], sid, "add_purchase", "purchases", f"Saved {qty} {item['unit']} {item['name']} for Rs {int(total_amount):,} ({proof_type}: {label})", f"DEV-{sid}-01")
+        msg = f"No-bill voucher {voucher_no} saved (weakest proof — flagged for officer review)." if weak_proof else f"Purchase saved ({label})."
+        if photo_reused:
+            msg += " Note: this photo fingerprint matches an earlier upload."
+        return self._send_json(201, {"ok": True, "voucher_no": voucher_no, "weak_proof": bool(weak_proof), "photo_reused": photo_reused, "message": msg})
+
+    # ======================== RATION DELIVERY & STOCK ========================
+    def _api_ration_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "committee", "hq", "auditor"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        conn = get_conn()
+        rows = _rows_list(conn.execute(
+            "SELECT d.*, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? ORDER BY d.date DESC, d.id DESC LIMIT 40",
+            (sid,),
+        ).fetchall())
+        return self._send_json(200, {"station_id": sid, "deliveries": rows})
+
+    def _api_ration_post(self) -> None:
+        user = self._require_auth(("station_in_charge", "committee"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        item_id = sanitize_str(body.get("item_id"), 30)
+        date_str = sanitize_str(body.get("date") or today_iso(), 12)
+        checker_1 = sanitize_str(body.get("checker_1"), 80)
+        checker_2 = sanitize_str(body.get("checker_2"), 80)
+        if not is_safe_date(date_str):
+            return self._send_error(400, "Invalid date.")
+        try:
+            qty_sent = float(body.get("qty_sent"))
+            qty_weighed = float(body.get("qty_weighed"))
+        except Exception:
+            return self._send_error(400, "Enter valid sent and weighed quantities.")
+        if qty_sent <= 0 or qty_weighed < 0:
+            return self._send_error(400, "Quantities must be positive.")
+        if not checker_1 or not checker_2:
+            return self._send_error(400, "Select two checkers who watched the weighing.")
+        if is_same_person(checker_1, checker_2):
+            return self._send_error(403, "Separation of duties: Checker 1 and Checker 2 must be two different people.")
+        if not body.get("both_watched"):
+            return self._send_error(400, "Tick that both checkers watched the weighing.")
+
+        conn = get_conn()
+        item = conn.execute("SELECT * FROM food_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            return self._send_error(400, "Invalid ration item.")
+        shortage_qty = round(qty_sent - qty_weighed, 2)
+        shortage_pct = round((shortage_qty / qty_sent) * 100, 2)
+        is_flag = 1 if shortage_pct > 1.0 else 0
+        conn.execute(
+            "INSERT INTO ration_deliveries (station_id,date,item_id,qty_sent,qty_weighed,shortage_qty,shortage_pct,is_shortage_flag,checker_1,checker_2,entered_by,device_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, date_str, item_id, qty_sent, qty_weighed, shortage_qty, shortage_pct, is_flag, checker_1, checker_2, user["name"], f"DEV-{sid}-01", now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "ration_delivery", "ration_deliveries", f"{item['name']}: sent {qty_sent} / weighed {qty_weighed} ({shortage_pct:.1f}% short). Checkers: {checker_1}, {checker_2}", f"DEV-{sid}-01")
+        msg = f"Short by {shortage_qty:.1f} {item['unit']} ({shortage_pct:.1f}%) — reported to HQ and weighed qty added to stock." if is_flag else f"Delivery saved (matches note). Weighed {qty_weighed} {item['unit']} added to stock."
+        return self._send_json(201, {"ok": True, "is_shortage_flag": bool(is_flag), "shortage_pct": shortage_pct, "message": msg})
+
+    def _api_stock_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("station_in_charge", "cook", "committee", "hq", "auditor"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        items = compute_stock_ledger(sid)
+        conn = get_conn()
+        waste = _rows_list(conn.execute(
+            "SELECT w.*, f.name as item_name, f.unit FROM waste_logs w JOIN food_items f ON f.id = w.item_id WHERE w.station_id = ? ORDER BY w.id DESC LIMIT 20",
+            (sid,),
+        ).fetchall())
+        summary = {
+            "low_count": sum(1 for x in items if x["status"] == "low"),
+            "amber_count": sum(1 for x in items if x["status"] == "amber"),
+            "enough_count": sum(1 for x in items if x["status"] == "enough"),
+        }
+        return self._send_json(200, {"station_id": sid, "as_of": today_iso(), "items": items, "waste_logs": waste, "summary": summary})
+
+    def _api_stock_waste_post(self) -> None:
+        user = self._require_auth(("station_in_charge", "cook"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        item_id = sanitize_str(body.get("item_id"), 30)
+        reason = sanitize_str(body.get("reason"), 200)
+        try:
+            qty = float(body.get("qty"))
+        except Exception:
+            return self._send_error(400, "Enter a valid waste quantity.")
+        if qty <= 0 or not reason:
+            return self._send_error(400, "Enter waste quantity and reason.")
+        conn = get_conn()
+        if not conn.execute("SELECT 1 FROM food_items WHERE id = ?", (item_id,)).fetchone():
+            return self._send_error(400, "Invalid item.")
+        conn.execute(
+            "INSERT INTO waste_logs (station_id,date,item_id,qty,reason,entered_by,created_at) VALUES (?,?,?,?,?,?,?)",
+            (sid, today_iso(), item_id, qty, reason, user["name"], now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "log_waste", "waste_logs", f"Waste {qty} of {item_id}: {reason}", f"DEV-{sid}-01")
+        return self._send_json(201, {"ok": True, "message": "Waste logged and stock updated."})
+
+    # ======================== MENU PLANNING ========================
+    def _api_menus_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("hq", "auditor", "station_in_charge", "cook"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM weekly_menus WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone()
+        if not row:
+            return self._send_json(200, {"menu": None})
+        menu = dict(row)
+        menu["weather_summary"] = json.loads(menu.pop("weather_summary_json"))
+        menu["plan"] = json.loads(menu.pop("plan_json"))
+        menu["shopping_list"] = json.loads(menu.pop("shopping_list_json"))
+        menu["stats"] = json.loads(menu.pop("stats_json"))
+        return self._send_json(200, {"menu": menu})
+
+    def _api_menus_weather(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("hq", "auditor", "station_in_charge", "cook"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        mode = sanitize_str(qs.get("mode") or "normal", 24)
+        return self._send_json(200, {"station_id": sid, "weather": get_station_weather(sid, mode)})
+
+    def _api_menus_generate(self) -> None:
+        user = self._require_auth(("hq", "station_in_charge", "cook", "auditor"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        body["station_id"] = sid
+        result = generate_weekly_menu(body)
+        return self._send_json(200, result)
+
+    def _api_menus_save(self) -> None:
+        user = self._require_auth(("hq",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = sanitize_str(body.get("station_id"), 10)
+        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        status = sanitize_str(body.get("status") or "draft", 20)
+        if status not in ("draft", "approved"):
+            return self._send_error(400, "Status must be draft or approved.")
+        if not isinstance(body.get("plan"), dict):
+            return self._send_error(400, "Menu plan is required.")
+        conn = get_conn()
+        now = now_utc_iso()
+        approved_by = user["name"] if status == "approved" else None
+        approved_at = now if status == "approved" else None
+        conn.execute(
+            """
+            INSERT INTO weekly_menus (station_id,week_start,status,target_calories,budget_per_day,location_importance,activity_profile,weather_mode,weather_summary_json,plan_json,shopping_list_json,stats_json,created_by,created_at,approved_by,approved_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(station_id, week_start) DO UPDATE SET
+              status=excluded.status, target_calories=excluded.target_calories, budget_per_day=excluded.budget_per_day,
+              location_importance=excluded.location_importance, activity_profile=excluded.activity_profile, weather_mode=excluded.weather_mode,
+              weather_summary_json=excluded.weather_summary_json, plan_json=excluded.plan_json, shopping_list_json=excluded.shopping_list_json,
+              stats_json=excluded.stats_json, approved_by=excluded.approved_by, approved_at=excluded.approved_at
+            """,
+            (
+                sid, wk, status, int(body.get("target_calories", 2800)), float(body.get("budget_per_day", 450)),
+                sanitize_str(body.get("location_importance") or "balanced", 20),
+                sanitize_str(body.get("activity_profile") or "standard", 30),
+                sanitize_str(body.get("weather_mode") or "normal", 24),
+                json.dumps(body.get("weather") or {}), json.dumps(body["plan"]),
+                json.dumps(body.get("shopping_list") or []), json.dumps(body.get("stats") or {}),
+                user["name"], now, approved_by, approved_at,
+            ),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "save_menu", "weekly_menus", f"Saved {status} menu for week {wk}", "HQ-WEB-01")
+        return self._send_json(201, {"ok": True, "status": status, "message": f"Menu {'approved and sent to station' if status == 'approved' else 'saved as draft'}."})
+
+    # ======================== MEAL SERVICE LOG ========================
+    def _api_meals_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("cook", "station_in_charge", "hq", "auditor"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        date_str = qs.get("date") if is_safe_date(qs.get("date")) else today_iso()
+        conn = get_conn()
+        planned = _get_station_menu_for_date(sid, date_str)
+        present_cnt = _get_present_headcount(sid, date_str)
+        logs = _rows_list(conn.execute("SELECT * FROM meal_logs WHERE station_id = ? AND date = ? ORDER BY id ASC", (sid, date_str)).fetchall())
+        for l in logs:
+            l["has_photo"] = bool(l.get("photo_data"))
+            l.pop("photo_data", None)
+        return self._send_json(200, {"station_id": sid, "date": date_str, "planned_menu": planned, "people_present": present_cnt, "logs": logs})
+
+    def _api_meals_post(self) -> None:
+        user = self._require_auth(("cook",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        date_str = sanitize_str(body.get("date") or today_iso(), 12)
+        meal_type = sanitize_str(body.get("meal_type"), 20).lower()
+        served_as_planned = 1 if body.get("served_as_planned", True) else 0
+        actual_menu = sanitize_str(body.get("actual_menu"), 200)
+        deviation_reason = sanitize_str(body.get("deviation_reason"), 240)
+        photo_data = body.get("photo_data") if isinstance(body.get("photo_data"), str) else ""
+        if len(photo_data) > 4_000_000:
+            return self._send_error(400, "Photo is too large.")
+        if meal_type not in MEAL_TYPES:
+            return self._send_error(400, "Choose breakfast, lunch, or dinner.")
+        if not is_safe_date(date_str):
+            return self._send_error(400, "Invalid date.")
+        try:
+            people_served = int(body.get("people_served"))
+        except Exception:
+            return self._send_error(400, "Enter number of people served.")
+        if people_served <= 0:
+            return self._send_error(400, "People served must be at least 1.")
+
+        planned_obj = _get_station_menu_for_date(sid, date_str)
+        planned_menu = planned_obj.get(meal_type, "Approved meal")
+        if not served_as_planned:
+            if not actual_menu or not deviation_reason:
+                return self._send_error(400, "Enter what was actually served and the reason for the change.")
+        else:
+            actual_menu = planned_menu
+            deviation_reason = ""
+
+        conn = get_conn()
+        if conn.execute("SELECT 1 FROM meal_logs WHERE station_id = ? AND date = ? AND meal_type = ?", (sid, date_str, meal_type)).fetchone():
+            return self._send_error(409, f"{meal_type.title()} is already logged for {date_str}.")
+
+        people_present = _get_present_headcount(sid, date_str)
+        photo_hash = sha256_hex(photo_data) if photo_data else None
+        photo_reused = 0
+        now = now_utc_iso()
+        if photo_hash:
+            existing = conn.execute("SELECT station_id, context FROM photo_registry WHERE photo_hash = ?", (photo_hash,)).fetchone()
+            if existing:
+                photo_reused = 1
+            else:
+                conn.execute("INSERT INTO photo_registry VALUES (?,?,?,?)", (photo_hash, sid, f"meal_log:{date_str}:{meal_type}", now))
+
+        conn.execute(
+            "INSERT INTO meal_logs (station_id,date,meal_type,planned_menu,served_as_planned,actual_menu,deviation_reason,people_served,people_present,photo_data,photo_hash,photo_reused_flag,entered_by,device_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, date_str, meal_type, planned_menu, served_as_planned, actual_menu, deviation_reason or None, people_served, people_present, photo_data or None, photo_hash, photo_reused, user["name"], f"DEV-{sid}-COOK", now),
+        )
+        conn.commit()
+        hc_var = abs(people_served - people_present) / max(1, people_present) > 0.15
+        log_audit_trail(user["name"], user["role"], sid, "log_meal", "meal_logs", f"Logged {meal_type} ({people_served} served vs {people_present} present){' [deviation]' if not served_as_planned else ''}{' [photo reused]' if photo_reused else ''}", f"DEV-{sid}-COOK")
+        msg = f"{meal_type.title()} saved ({people_served} served)."
+        if photo_reused:
+            msg += " Flagged: photo matches an earlier upload."
+        if hc_var:
+            msg += f" Notice: headcount differs >15% from present staff ({people_present})."
+        return self._send_json(201, {"ok": True, "photo_reused": bool(photo_reused), "headcount_flag": hc_var, "message": msg})
+
+    # ======================== SUNDAY COUNT ========================
+    def _api_sunday_count_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth(("committee", "hq", "auditor"))
+        if not user:
+            return
+        sid = self._resolve_station(user, qs.get("station_id"))
+        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        book_cash, book_stock_val, items = _get_book_cash_and_stock(sid, wk)
+        conn = get_conn()
+        saved = _row_dict(conn.execute("SELECT * FROM sunday_counts WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone())
+        if saved:
+            saved["items"] = json.loads(saved.pop("items_json"))
+        history = _rows_list(conn.execute("SELECT week_start, book_cash, counted_cash, cash_diff_pct, stock_diff_pct, signer_1, signer_2, flagged_to_hq, on_time, signed_at FROM sunday_counts WHERE station_id = ? ORDER BY week_start DESC LIMIT 8", (sid,)).fetchall())
+        return self._send_json(200, {
+            "station_id": sid,
+            "week_start": wk,
+            "book_cash": book_cash,
+            "book_stock_value": book_stock_val,
+            "items": items,
+            "saved_count": saved,
+            "history": history,
+        })
+
+    def _api_sunday_count_post(self) -> None:
+        user = self._require_auth(("committee",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = self._resolve_station(user, body.get("station_id"))
+        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        signer_2 = sanitize_str(body.get("signer_2"), 80)
+        if not signer_2:
+            return self._send_error(400, "Select the second committee member.")
+        if is_same_person(user["name"], signer_2):
+            return self._send_error(403, "Separation of duties: the second signer must be a different committee member.")
+        if not body.get("confirmed"):
+            return self._send_error(400, "Tick that both of you counted together and the figures are correct.")
+        conn = get_conn()
+        if conn.execute("SELECT 1 FROM sunday_counts WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone():
+            return self._send_error(409, f"Sunday count for week {wk} is already signed.")
+        book_cash, book_stock_val, items = _get_book_cash_and_stock(sid, wk)
+        try:
+            counted_cash = float(body.get("counted_cash"))
+        except Exception:
+            return self._send_error(400, "Enter a valid cash counted amount.")
+        counted_items = body.get("items") or {}
+        counted_stock_val = 0.0
+        for it in items:
+            iid = it["item_id"]
+            val = float(counted_items.get(iid, it["book_qty"]))
+            counted_stock_val += max(0.0, val) * it["standard_price"]
+        counted_stock_val = round(counted_stock_val)
+        cash_diff = round(counted_cash - book_cash)
+        cash_diff_pct = round((cash_diff / max(1.0, book_cash)) * 100, 2)
+        stock_diff = round(counted_stock_val - book_stock_val)
+        stock_diff_pct = round((stock_diff / max(1.0, book_stock_val)) * 100, 2)
+        flagged = 1 if (abs(cash_diff_pct) > 1.0 or abs(stock_diff_pct) > 2.0) else 0
+        conn.execute(
+            "INSERT INTO sunday_counts (station_id,week_start,book_cash,counted_cash,cash_diff,cash_diff_pct,book_stock_value,counted_stock_value,stock_diff,stock_diff_pct,items_json,signer_1,signer_2,on_time,flagged_to_hq,signed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+            (sid, wk, book_cash, counted_cash, cash_diff, cash_diff_pct, book_stock_val, counted_stock_val, stock_diff, stock_diff_pct, json.dumps(counted_items), user["name"], signer_2, flagged, now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "sunday_count", "sunday_counts", f"Signed weekly count ({wk}). Cash diff {cash_diff_pct:.2f}%, Stock diff {stock_diff_pct:.2f}%. Signer 2: {signer_2}", "COMMITTEE")
+        msg = "Weekly report signed and flagged to HQ for review due to difference above threshold." if flagged else "Weekly report signed. Cash and stock match books within threshold."
+        return self._send_json(201, {"ok": True, "flagged_to_hq": bool(flagged), "message": msg})
+
+    # ======================== HQ OVERVIEW & DOSSIER ========================
+    def _api_hq_overview(self) -> None:
+        user = self._require_auth(("hq", "auditor"))
+        if not user:
+            return
+        scores = compute_all_warning_scores()
+        ranked = sorted(scores, key=lambda x: x["score"], reverse=True)
+        conn = get_conn()
+        pending_shops = int(conn.execute("SELECT COUNT(*) FROM suppliers WHERE status = 'pending'").fetchone()[0])
+        flagged_sync = int(conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged'").fetchone()[0])
+        overdue_findings = int(conn.execute("SELECT COUNT(*) FROM audit_findings WHERE status = 'overdue'").fetchone()[0])
+        return self._send_json(200, {
+            "stations": scores,
+            "ranked": ranked,
+            "look_first": [s for s in ranked if s["score"] >= 9][:6],
+            "summary": {
+                "high": sum(1 for s in scores if s["level"] == "High"),
+                "medium": sum(1 for s in scores if s["level"] == "Medium"),
+                "low": sum(1 for s in scores if s["level"] == "Low"),
+                "pending_shops": pending_shops,
+                "flagged_sync": flagged_sync,
+                "overdue_findings": overdue_findings,
+            },
+            "disclaimer": "A warning score is not proof of wrongdoing. It only helps HQ choose where to look first.",
+        })
+
+    def _api_hq_station(self, sid: str) -> None:
+        user = self._require_auth(("hq", "auditor"))
+        if not user:
+            return
+        conn = get_conn()
+        st = _row_dict(conn.execute("SELECT * FROM stations WHERE id = ?", (sid,)).fetchone())
+        if not st:
+            return self._send_error(404, "Station not found.")
+        score = compute_warning_score(sid)
+        purchases = _rows_list(conn.execute("SELECT p.date, p.qty, p.unit_price, p.usual_price, p.total_amount, p.proof_type, p.bill_no, p.voucher_no, p.weak_proof, p.is_repeated_flag, f.name as item_name, sp.name as supplier_name FROM purchases p JOIN food_items f ON f.id = p.item_id JOIN suppliers sp ON sp.id = p.supplier_id WHERE p.station_id = ? ORDER BY p.date DESC LIMIT 12", (sid,)).fetchall())
+        deliveries = _rows_list(conn.execute("SELECT d.date, d.qty_sent, d.qty_weighed, d.shortage_pct, d.is_shortage_flag, d.checker_1, d.checker_2, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? ORDER BY d.date DESC LIMIT 8", (sid,)).fetchall())
+        meals = _rows_list(conn.execute("SELECT date, meal_type, planned_menu, actual_menu, served_as_planned, deviation_reason, people_served, people_present, photo_reused_flag FROM meal_logs WHERE station_id = ? ORDER BY date DESC LIMIT 10", (sid,)).fetchall())
+        counts = _rows_list(conn.execute("SELECT week_start, cash_diff_pct, stock_diff_pct, signer_1, signer_2, flagged_to_hq, on_time FROM sunday_counts WHERE station_id = ? ORDER BY week_start DESC LIMIT 4", (sid,)).fetchall())
+        findings = _rows_list(conn.execute("SELECT * FROM audit_findings WHERE station_id = ? ORDER BY id DESC", (sid,)).fetchall())
+        fb = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ?", (sid,)).fetchall()
+        fb_avg = round(sum(int(r["rating"]) for r in fb) / len(fb), 1) if len(fb) >= 5 else None
+        return self._send_json(200, {
+            "station": st,
+            "warning": score,
+            "purchases": purchases,
+            "deliveries": deliveries,
+            "meals": meals,
+            "sunday_counts": counts,
+            "findings": findings,
+            "feedback": {"count": len(fb), "average": fb_avg, "hidden": len(fb) < 5},
+        })
+
+    # ======================== AUDIT VISITS & FINDINGS ========================
+    def _api_audit_get(self) -> None:
+        user = self._require_auth(("hq", "auditor"))
+        if not user:
+            return
+        conn = get_conn()
+        visits = _rows_list(conn.execute("SELECT v.*, s.name as station_name FROM audit_visits v JOIN stations s ON s.id = v.station_id ORDER BY v.visit_date DESC, v.id DESC").fetchall())
+        findings = _rows_list(conn.execute("SELECT f.*, s.name as station_name FROM audit_findings f JOIN stations s ON s.id = f.station_id ORDER BY CASE f.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, f.id DESC").fetchall())
+        counts = {
+            "open": sum(1 for f in findings if f["status"] == "open"),
+            "overdue": sum(1 for f in findings if f["status"] == "overdue"),
+            "scheduled": sum(1 for v in visits if v["status"] == "scheduled"),
+            "closed": sum(1 for f in findings if f["status"] == "closed"),
+        }
+        return self._send_json(200, {"visits": visits, "findings": findings, "counts": counts})
+
+    def _api_audit_visit_post(self) -> None:
+        user = self._require_auth(("hq",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = sanitize_str(body.get("station_id"), 10)
+        visit_date = sanitize_str(body.get("visit_date"), 12)
+        note = sanitize_str(body.get("note"), 240)
+        if not is_safe_date(visit_date):
+            return self._send_error(400, "Choose a valid visit date.")
+        conn = get_conn()
+        if not conn.execute("SELECT 1 FROM stations WHERE id = ?", (sid,)).fetchone():
+            return self._send_error(400, "Station not found.")
+        conn.execute(
+            "INSERT INTO audit_visits (station_id,visit_date,note,status,scheduled_by,created_at) VALUES (?,?,?,'scheduled',?,?)",
+            (sid, visit_date, note or "Unannounced check based on warning review", user["name"], now_utc_iso()),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "schedule_visit", "audit_visits", f"Scheduled surprise visit for {sid} on {visit_date}", "HQ-WEB-01")
+        return self._send_json(201, {"ok": True, "message": f"Surprise visit scheduled for {sid} on {visit_date}."})
+
+    def _api_audit_visit_patch(self, visit_id: int) -> None:
+        user = self._require_auth(("hq",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        status = sanitize_str(body.get("status"), 20)
+        if status not in ("scheduled", "completed", "cancelled"):
+            return self._send_error(400, "Invalid visit status.")
+        conn = get_conn()
+        conn.execute("UPDATE audit_visits SET status=? WHERE id=?", (status, visit_id))
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], None, "update_visit", "audit_visits", f"Visit #{visit_id} marked {status}", "HQ-WEB-01")
+        return self._send_json(200, {"ok": True, "message": f"Visit marked {status}."})
+
+    def _api_audit_finding_post(self) -> None:
+        user = self._require_auth(("auditor", "hq"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        sid = sanitize_str(body.get("station_id"), 10)
+        finding = sanitize_str(body.get("finding"), 400)
+        severity = sanitize_str(body.get("severity") or "medium", 20).lower()
+        owner = sanitize_str(body.get("responsible_person"), 100)
+        deadline = sanitize_str(body.get("deadline"), 12)
+        if not finding or not owner or not is_safe_date(deadline):
+            return self._send_error(400, "Finding description, responsible person, and deadline are required.")
+        if severity not in ("low", "medium", "high"):
+            return self._send_error(400, "Severity must be low, medium, or high.")
+        conn = get_conn()
+        if not conn.execute("SELECT 1 FROM stations WHERE id = ?", (sid,)).fetchone():
+            return self._send_error(400, "Station not found.")
+        now = now_utc_iso()
+        conn.execute(
+            "INSERT INTO audit_findings (station_id,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,'open',?,?,?)",
+            (sid, finding, severity, owner, deadline, user["name"], now, now),
+        )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], sid, "add_finding", "audit_findings", f"Added {severity} finding (owner: {owner}, due {deadline}): {finding[:100]}", "AUDIT")
+        return self._send_json(201, {"ok": True, "message": "Audit finding added (append-only; original records unchanged)."})
+
+    def _api_audit_finding_patch(self, finding_id: int) -> None:
+        user = self._require_auth(("hq", "auditor"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        status = sanitize_str(body.get("status"), 20)
+        if status not in ("open", "overdue", "closed"):
+            return self._send_error(400, "Status must be open, overdue, or closed.")
+        conn = get_conn()
+        f = conn.execute("SELECT station_id FROM audit_findings WHERE id = ?", (finding_id,)).fetchone()
+        if not f:
+            return self._send_error(404, "Finding not found.")
+        conn.execute("UPDATE audit_findings SET status=?, updated_at=? WHERE id=?", (status, now_utc_iso(), finding_id))
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], f["station_id"], "update_finding", "audit_findings", f"Finding #{finding_id} status -> {status}", "HQ-WEB-01")
+        return self._send_json(200, {"ok": True, "message": f"Finding marked {status}."})
+
+    # ======================== REPORTS & CSV ========================
+    def _api_reports_get(self) -> None:
+        user = self._require_auth(("hq", "auditor", "accounts"))
+        if not user:
+            return
+        return self._send_json(200, compute_targets_and_report())
+
+    def _api_reports_csv(self) -> None:
+        user = self._require_auth(("hq", "auditor", "accounts"))
+        if not user:
+            return
+        report = compute_targets_and_report()
+        headers = ["Station ID", "Station Name", "Province", "Personnel", "Est Meals (Month)", "Approved Funds (Week Rs)", "Total Spent (Rs)", "Cost per Meal (Rs)", "Avg Rating", "Ratings Count", "Warning Score", "Warning Level"]
+        lines = [",".join(csv_cell(h) for h in headers)]
+        for s in report["stations"]:
+            avg_txt = f"{s['avg_rating']:.1f}" if s["avg_rating"] is not None else "Hidden (<5)"
+            lines.append(",".join(csv_cell(v) for v in [
+                s["station_id"], s["station_name"], s["province"], s["personnel_count"],
+                s["meals_logged_month"], s["funds_approved_week"], s["total_spent"],
+                s["cost_per_meal"], avg_txt, s["rating_count"], s["warning_score"], s["warning_level"],
+            ]))
+        payload = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", 'attachment; filename="mmas_station_report.csv"')
+        self.send_header("Content-Length", str(len(payload)))
+        self._send_security_headers(is_api=True)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    # ======================== OFFLINE SYNC ========================
+    def _api_sync_logs_get(self, qs: dict[str, str]) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        conn = get_conn()
+        if user["role"] in ("hq", "auditor", "accounts"):
+            rows = _rows_list(conn.execute("SELECT * FROM sync_logs ORDER BY CASE status WHEN 'flagged' THEN 0 ELSE 1 END, id DESC LIMIT 60").fetchall())
+        else:
+            sid = self._resolve_station(user, qs.get("station_id"))
+            rows = _rows_list(conn.execute("SELECT * FROM sync_logs WHERE station_id = ? ORDER BY id DESC LIMIT 40", (sid,)).fetchall())
+        for r in rows:
+            try:
+                r["payload"] = json.loads(r.pop("payload_json"))
+            except Exception:
+                r["payload"] = {}
+        return self._send_json(200, {"logs": rows})
+
+    def _api_sync_upload(self) -> None:
+        user = self._require_auth()
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        entries = body.get("entries")
+        signal_quality = sanitize_str(body.get("signal_quality") or "weak", 20).lower()
+        if not isinstance(entries, list) or not entries:
+            return self._send_error(400, "No queued entries to upload.")
+        limit_hrs = SIGNAL_DELAY_LIMITS.get(signal_quality, 72.0)
+        conn = get_conn()
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_str = now_utc_iso()
+        results = []
+        flagged_cnt = 0
+
+        for e in entries[:50]:
+            local_uuid = sanitize_str(e.get("local_uuid") or f"uuid-{int(now_dt.timestamp()*1000)}", 80)
+            sid = self._resolve_station(user, e.get("station_id"))
+            rec_type = sanitize_str(e.get("record_type") or "attendance", 40)
+            payload = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+            device_id = sanitize_str(e.get("device_id") or f"DEV-{sid}-OFF", 40)
+            entered_at_str = sanitize_str(e.get("entered_at") or now_str, 40)
+            entered_dt = _parse_iso_utc(entered_at_str) or now_dt
+            diff_hrs = round((now_dt - entered_dt).total_seconds() / 3600.0, 1)
+
+            is_future = 1 if diff_hrs < -0.17 else 0  # >10 min in the future
+            is_late = 1 if diff_hrs > limit_hrs else 0
+            is_conflict = 0
+            notes = []
+
+            if is_future:
+                notes.append(f"Device clock is {abs(diff_hrs):.1f}h ahead of HQ server clock.")
+            if is_late:
+                notes.append(f"Uploaded {diff_hrs:.1f}h late (allowed limit for {signal_quality} signal: {int(limit_hrs)}h).")
+
+            # Check conflicts — NEVER delete or overwrite existing record
+            if e.get("simulate_conflict"):
+                is_conflict = 1
+                notes.append("Conflicting version detected for an already locked record. Both versions retained for HQ review.")
+            elif rec_type == "attendance" and is_safe_date(payload.get("date")):
+                if conn.execute("SELECT 1 FROM attendance_locks WHERE station_id = ? AND date = ?", (sid, payload["date"])).fetchone():
+                    is_conflict = 1
+                    notes.append(f"Attendance for {payload['date']} is already locked at HQ. Both versions retained.")
+            elif rec_type == "meal_log" and is_safe_date(payload.get("date")) and payload.get("meal_type"):
+                if conn.execute("SELECT 1 FROM meal_logs WHERE station_id = ? AND date = ? AND meal_type = ?", (sid, payload["date"], payload["meal_type"])).fetchone():
+                    is_conflict = 1
+                    notes.append(f"Meal log {payload['meal_type']} for {payload['date']} already exists. Both versions retained.")
+
+            status = "flagged" if (is_future or is_late or is_conflict) else "stored"
+            if status == "flagged":
+                flagged_cnt += 1
+            note_txt = " ".join(notes) if notes else "Stored normally with HQ received timestamp."
+            conn.execute(
+                "INSERT INTO sync_logs (local_uuid,station_id,record_type,payload_json,device_id,entered_by,entered_at,received_at,signal_quality,delay_hours,is_late,is_future_clock,is_conflict,conflict_note,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (local_uuid, sid, rec_type, json.dumps(payload), device_id, user["name"], entered_at_str, now_str, signal_quality, diff_hrs, is_late, is_future, is_conflict, note_txt, status),
+            )
+            results.append({"local_uuid": local_uuid, "status": status, "note": note_txt})
+
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], user.get("station_id"), "sync_upload", "sync_logs", f"Uploaded {len(results)} offline entry/entries ({flagged_cnt} flagged)", "SYNC")
+        return self._send_json(201, {"ok": True, "received_at": now_str, "stored": len(results) - flagged_cnt, "flagged": flagged_cnt, "results": results})
+
+    def _api_sync_resolve(self, log_id: int) -> None:
+        user = self._require_auth(("hq", "auditor"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        note = sanitize_str(body.get("note") or "Reviewed by officer", 240)
+        conn = get_conn()
+        row = conn.execute("SELECT station_id, conflict_note FROM sync_logs WHERE id = ?", (log_id,)).fetchone()
+        if not row:
+            return self._send_error(404, "Sync record not found.")
+        updated_note = f"{row['conflict_note']} | Resolution: {note}"
+        conn.execute("UPDATE sync_logs SET status='reviewed', conflict_note=? WHERE id=?", (updated_note, log_id))
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], row["station_id"], "resolve_sync", "sync_logs", f"Reviewed sync #{log_id}: {note}", "HQ-WEB-01")
+        return self._send_json(200, {"ok": True, "message": "Flagged sync record marked reviewed."})
+
+    # ======================== IMMUTABLE AUDIT TRAIL ========================
+    def _api_audit_trail_get(self) -> None:
+        user = self._require_auth(("hq", "auditor", "accounts"))
+        if not user:
+            return
+        conn = get_conn()
+        rows = _rows_list(conn.execute("SELECT * FROM audit_trail ORDER BY id DESC LIMIT 120").fetchall())
+        return self._send_json(200, {"entries": rows})
