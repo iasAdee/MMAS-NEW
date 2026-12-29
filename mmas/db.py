@@ -354,9 +354,12 @@ def _seed(conn: sqlite3.Connection) -> None:
             (d["id"], d["name"], d["meal_type"], d["main_protein_key"], d["calories"], d["protein_g"], d["carbs_g"], d["fat_g"], d["fiber_g"], d["iron_mg"], d["sodium_mg"], d["cost_rs"], json.dumps(d["regions"]), d["coastal_only"], json.dumps(d["seasons"]), json.dumps(d["weather_tags"]), d["vegetarian"], json.dumps(d["allergens"]), json.dumps(d["ingredients"]), d["nutrition_note"]),
         )
 
-    # Employee rosters using ONLY designations: Sepoy, SI, MIS Officer, Account Officer, DC
+    # Exact full employee rosters matching stations.personnel_count (1,086 total across 31 stations)
+    # Using ONLY designations: Sepoy, SI, MIS Officer, Account Officer, DC
     designations_pool = ["Sepoy", "Sepoy", "Sepoy", "SI", "MIS Officer", "Account Officer", "Sepoy", "Sepoy", "SI", "Sepoy", "MIS Officer", "DC"]
+    personnel_batch: list[tuple] = []
     for si, s in enumerate(STATIONS_DATA):
+        target_cnt = int(s["personnel_count"])
         if s["id"] == "S11":
             fixed = [
                 ("S11-P01", "S11", "Kashif Mehmood", "SI", 0),
@@ -368,15 +371,14 @@ def _seed(conn: sqlite3.Connection) -> None:
                 ("S11-P07", "S11", "Usman Malik", "Sepoy", 1),
                 ("S11-P08", "S11", "Arslan Siddiqui", "DC", 0),
             ]
-            conn.executemany("INSERT INTO personnel VALUES (?,?,?,?,?)", fixed)
-            for i in range(9, 17):
+            personnel_batch.extend(fixed)
+            for i in range(9, target_cnt + 1):
                 des = designations_pool[(i + si) % len(designations_pool)]
                 if des == "DC":
                     des = "Sepoy"
-                conn.execute("INSERT INTO personnel VALUES (?,?,?,?,?)", (f"S11-P{i:02d}", "S11", f"{first_names[(i+si)%len(first_names)]} {last_names[(i*3+si)%len(last_names)]}", des, 0))
+                personnel_batch.append((f"S11-P{i:02d}", "S11", f"{first_names[(i+si)%len(first_names)]} {last_names[(i*3+si)%len(last_names)]}", des, 0))
         else:
-            roster_size = min(12, max(8, round(s["personnel_count"] / 4)))
-            for i in range(1, roster_size + 1):
+            for i in range(1, target_cnt + 1):
                 if i == 1:
                     des = "SI"
                 elif i == 2:
@@ -387,7 +389,8 @@ def _seed(conn: sqlite3.Connection) -> None:
                     des = "DC"
                 else:
                     des = "Sepoy"
-                conn.execute("INSERT INTO personnel VALUES (?,?,?,?,?)", (f"{s['id']}-P{i:02d}", s["id"], f"{first_names[(i*2+si)%len(first_names)]} {last_names[(i+si*3)%len(last_names)]}", des, 1 if i <= 3 else 0))
+                personnel_batch.append((f"{s['id']}-P{i:02d}", s["id"], f"{first_names[(i*2+si)%len(first_names)]} {last_names[(i+si*3)%len(last_names)]}", des, 1 if i <= 3 else 0))
+    conn.executemany("INSERT INTO personnel VALUES (?,?,?,?,?)", personnel_batch)
 
     # Baseline stock (current week opening balance; generous enough for 1 week of meals,
     # while intentionally low on demo alert items so low-stock warnings appear cleanly)
@@ -438,11 +441,17 @@ def _seed(conn: sqlite3.Connection) -> None:
         shop_ids[s["id"]] = ids
 
     # Strictly 1 week of attendance data (Mon 2026-12-21 .. Sat 2026-12-26; Sun Dec 27 open for live entry)
+    att_batch: list[tuple] = []
+    lock_batch: list[tuple] = []
+    people_by_station: dict[str, list[str]] = {}
+    for row in conn.execute("SELECT id, station_id FROM personnel ORDER BY station_id, id").fetchall():
+        people_by_station.setdefault(row["station_id"], []).append(row["id"])
     for d_off in range(-6, 0):
         dt_str = add_days("2026-12-27", d_off)
         for si, s in enumerate(STATIONS_DATA):
-            people = conn.execute("SELECT id FROM personnel WHERE station_id = ?", (s["id"],)).fetchall()
-            for pi, p in enumerate(people):
+            actor = "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}"
+            dev = f"DEV-{s['id']}-01"
+            for pi, pid in enumerate(people_by_station.get(s["id"], [])):
                 status = "Present"
                 app_no = None
                 if pi == 1 and d_off in (-2, -1):
@@ -451,11 +460,13 @@ def _seed(conn: sqlite3.Connection) -> None:
                     status, app_no = "R&R", f"APR-{5120+si}"
                 elif pi == 3 and d_off == -1 and si % 3 == 0:
                     status, app_no = "Temporary duty", f"TD-{2100+si}"
-                conn.execute(
-                    "INSERT INTO attendance_records (station_id, date, person_id, status, approval_no, entered_by, device_id, created_at, is_current) VALUES (?,?,?,?,?,?,?,?,1)",
-                    (s["id"], dt_str, p["id"], status, app_no, "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", f"DEV-{s['id']}-01", f"{dt_str}T07:45:00Z"),
-                )
-            conn.execute("INSERT INTO attendance_locks VALUES (?,?,?,?,?,1)", (s["id"], dt_str, "SI Kashif Mehmood" if s["id"] == "S11" else f"SI {s['short_name']}", f"DEV-{s['id']}-01", f"{dt_str}T08:05:00Z"))
+                att_batch.append((s["id"], dt_str, pid, status, app_no, actor, dev, f"{dt_str}T07:45:00Z"))
+            lock_batch.append((s["id"], dt_str, actor, dev, f"{dt_str}T08:05:00Z"))
+    conn.executemany(
+        "INSERT INTO attendance_records (station_id, date, person_id, status, approval_no, entered_by, device_id, created_at, is_current) VALUES (?,?,?,?,?,?,?,?,1)",
+        att_batch,
+    )
+    conn.executemany("INSERT INTO attendance_locks VALUES (?,?,?,?,?,1)", lock_batch)
 
     # Attendance corrections (pending, approved, rejected)
     conn.execute(
@@ -657,8 +668,9 @@ def _seed(conn: sqlite3.Connection) -> None:
         sid = s["id"]
         hc = s["personnel_count"]
         if sid == "S11":
-            log_seed_meal("S11", "2026-12-26", "lunch", DISH_CATALOGUE[18], 35, 36, tm="13:20:00Z")
-            log_seed_meal("S11", "2026-12-27", "breakfast", DISH_CATALOGUE[4], 36, 36, tm="08:40:00Z")
+            # Matches exact S11 saved attendance: 39 present on Dec 26 (1 On leave), 40 on Dec 27 roster
+            log_seed_meal("S11", "2026-12-26", "lunch", DISH_CATALOGUE[18], 38, 39, tm="13:20:00Z")
+            log_seed_meal("S11", "2026-12-27", "breakfast", DISH_CATALOGUE[4], 40, 40, tm="08:40:00Z")
         elif sid == "S10":  # Reused photo + deviation + headcount mismatch
             log_seed_meal(sid, "2026-12-24", "lunch", DISH_CATALOGUE[13], hc, hc, photo_hash="seed-reuse-s10-lunch", tm="13:10:00Z")
             log_seed_meal(sid, "2026-12-25", "lunch", DISH_CATALOGUE[25], round(hc * 0.72), hc, as_planned=0, actual_name="Daal chana + roti (2)", dev_reason="Chicken delivery delayed", photo_hash="seed-reuse-s10-lunch", reused=1, tm="13:25:00Z")

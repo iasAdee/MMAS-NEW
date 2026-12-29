@@ -105,21 +105,33 @@ def _get_station_menu_for_date(station_id: str, date_str: str) -> dict[str, str]
     }
 
 
-def _get_present_headcount(station_id: str, date_str: str) -> int:
+def _get_present_headcount_info(station_id: str, date_str: str) -> tuple[int, bool]:
+    """Return exact (headcount, attendance_locked) strictly from attendance_records / personnel."""
     conn = get_conn()
-    cnt = conn.execute(
-        "SELECT COUNT(*) FROM attendance_records WHERE station_id = ? AND date = ? AND is_current = 1 AND status IN ('Present','Temporary duty')",
+    lock_row = conn.execute(
+        "SELECT count_temp_duty FROM attendance_locks WHERE station_id = ? AND date = ?",
         (station_id, date_str),
-    ).fetchone()[0]
-    if cnt and cnt > 0:
-        # Scale up if roster table is a subset of station personnel_count
-        total_roster = conn.execute("SELECT COUNT(*) FROM personnel WHERE station_id = ?", (station_id,)).fetchone()[0]
-        st = conn.execute("SELECT personnel_count FROM stations WHERE id = ?", (station_id,)).fetchone()
-        if st and total_roster > 0 and st["personnel_count"] > total_roster:
-            return round((cnt / total_roster) * int(st["personnel_count"]))
-        return int(cnt)
+    ).fetchone()
+    if lock_row is not None:
+        count_td = bool(lock_row["count_temp_duty"])
+        allowed_statuses = ("Present", "Temporary duty") if count_td else ("Present",)
+        placeholders = ",".join("?" for _ in allowed_statuses)
+        cnt = conn.execute(
+            f"SELECT COUNT(*) FROM attendance_records WHERE station_id = ? AND date = ? AND is_current = 1 AND status IN ({placeholders})",
+            (station_id, date_str, *allowed_statuses),
+        ).fetchone()[0]
+        return int(cnt), True
+    # Attendance not saved for this date yet — use the exact station roster count
+    roster_cnt = conn.execute("SELECT COUNT(*) FROM personnel WHERE station_id = ?", (station_id,)).fetchone()[0]
+    if roster_cnt and roster_cnt > 0:
+        return int(roster_cnt), False
     st = conn.execute("SELECT personnel_count FROM stations WHERE id = ?", (station_id,)).fetchone()
-    return int(st["personnel_count"]) if st else 36
+    return (int(st["personnel_count"]) if st else 36), False
+
+
+def _get_present_headcount(station_id: str, date_str: str) -> int:
+    cnt, _ = _get_present_headcount_info(station_id, date_str)
+    return cnt
 
 
 def _get_book_cash_and_stock(station_id: str, week_start: str) -> tuple[float, float, list[dict[str, Any]]]:
@@ -903,15 +915,15 @@ class MMASHandler(BaseHTTPRequestHandler):
                     (sid, week_start, end_date),
                 ).fetchall()
                 roster_sz = conn.execute("SELECT COUNT(*) FROM personnel WHERE station_id = ?", (sid,)).fetchone()[0]
-                if att and roster_sz > 0:
-                    scale = float(s["personnel_count"]) / float(roster_sz)
+                if att:
                     elig = sum(1 for a in att if a["status"] in ("Present", "Temporary duty"))
                     excl = sum(1 for a in att if a["status"] not in ("Present", "Temporary duty"))
-                    pd = max(1, round(elig * scale))
-                    ex = round(excl * scale)
+                    pd = elig
+                    ex = excl
                 else:
-                    pd = int(s["personnel_count"]) * 6
-                    ex = int(s["personnel_count"])
+                    cnt = roster_sz or int(s["personnel_count"])
+                    pd = cnt * 6
+                    ex = cnt
                 rows.append({
                     "station_id": sid,
                     "station_name": s["name"],
@@ -1410,7 +1422,7 @@ class MMASHandler(BaseHTTPRequestHandler):
         date_str = qs.get("date") if is_safe_date(qs.get("date")) else today_iso()
         conn = get_conn()
         planned = _get_station_menu_for_date(sid, date_str)
-        present_cnt = _get_present_headcount(sid, date_str)
+        present_cnt, att_locked = _get_present_headcount_info(sid, date_str)
         logs = _rows_list(conn.execute("SELECT * FROM meal_logs WHERE station_id = ? AND date = ? ORDER BY id ASC", (sid, date_str)).fetchall())
         usage_rows = _rows_list(conn.execute(
             "SELECT u.*, f.name as item_name, f.unit FROM stock_usage_logs u JOIN food_items f ON f.id = u.item_id WHERE u.station_id = ? AND u.date = ? ORDER BY u.id ASC",
@@ -1456,6 +1468,7 @@ class MMASHandler(BaseHTTPRequestHandler):
             "date": date_str,
             "planned_menu": planned,
             "people_present": present_cnt,
+            "attendance_locked": att_locked,
             "logs": logs,
             "dishes": dishes,
             "budget": compute_station_budget(sid),

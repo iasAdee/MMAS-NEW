@@ -1495,7 +1495,7 @@ async function viewMeals(root) {
         <h1>Log a meal</h1>
         <p>Logging a meal automatically deducts the ingredients used from stock and updates your stock value balance.</p>
       </div>
-      <div class="subtle">Present today: <strong>${data.people_present}</strong></div>
+      <div class="subtle">Present today: <strong>${data.people_present}</strong> ${data.attendance_locked ? '<span style="color:var(--ok);font-weight:600;">(from saved attendance)</span>' : '<span style="color:var(--warn);font-weight:600;">(attendance not saved yet — full roster)</span>'}</div>
     </div>
     <div class="kpi-grid">
       <div class="kpi teal"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">Updates immediately when meal is saved</div></div>
