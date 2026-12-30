@@ -40,9 +40,10 @@ const state = {
     station_report: "generate",
   },
   selectedWeek: "2026-12-21",
-  attDate: "2026-12-27",
-  mealDate: "2026-12-27",
+  attDate: "2026-12-29",
+  mealDate: "2026-12-29",
   mealSlot: "lunch",
+  editingMealId: null,
   mealPhoto: "",
   purchasePhoto: "",
   reportProofName: "",
@@ -208,7 +209,7 @@ function renderWeekFilterBar(activeWk = state.selectedWeek, opts = {}) {
       <div class="week-bar-right">
         <span class="st-text st-${statusCls}">${esc(statusLabel)}</span>
         <select class="week-select" data-wk-select="1" aria-label="Select week">${optsHtml}</select>
-        <input type="date" class="week-date" data-wk-date="1" value="${esc(safeWk)}" aria-label="Pick any date to jump to its week">
+        ${opts.hideDatePicker ? "" : `<span class="subtle" style="font-size:11.5px;white-space:nowrap;">Week of</span><input type="date" class="week-date" data-wk-date="1" value="${esc(safeWk)}" title="Pick any date to jump to its Monday–Sunday week" aria-label="Jump to week containing date">`}
       </div>
     </div>
   `;
@@ -234,7 +235,15 @@ function bindWeekFilterBar(root, onChange, opts = {}) {
   const sel = bar.querySelector('[data-wk-select="1"]');
   if (sel) sel.onchange = (e) => apply(e.target.value);
   const dtInput = bar.querySelector('[data-wk-date="1"]');
-  if (dtInput) dtInput.onchange = (e) => { if (e.target.value) apply(snapWeekMonday(e.target.value)); };
+  if (dtInput) dtInput.onchange = (e) => {
+    const val = e.target.value;
+    if (!val || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return;
+    if (typeof opts.onDatePick === "function") {
+      opts.onDatePick(val);
+      return;
+    }
+    apply(snapWeekMonday(val));
+  };
   if (opts.onAfterBind) opts.onAfterBind(bar);
 }
 
@@ -410,6 +419,7 @@ function switchUser() {
   state.menuResult = null;
   state.menuSavedStatus = null;
   state.menuDirty = false;
+  state.editingMealId = null;
   state.mealPhoto = "";
   state.purchasePhoto = "";
   state.reportProofName = "";
@@ -530,6 +540,8 @@ async function bootApp() {
   try {
     state.meta = await api("/api/meta");
     setSelectedWeek(state.meta.previous_week_start || state.meta.week_start || "2026-12-21");
+    state.attDate = state.meta.today || "2026-12-29";
+    state.mealDate = state.meta.today || "2026-12-29";
     state.selectedStation = "S11";
     state.feedbackStation = "S11";
     renderApp();

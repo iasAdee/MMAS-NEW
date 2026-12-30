@@ -178,8 +178,17 @@ function bindSignInEvents() {
       state.menuResult = null;
       state.menuSavedStatus = null;
       state.menuDirty = false;
+      state.editingMealId = null;
       state.mealPhoto = "";
       state.purchasePhoto = "";
+      const today = state.meta?.today || "2026-12-29";
+      state.attDate = today;
+      state.mealDate = today;
+      if (["station_in_charge", "cook"].includes(res.user.role)) {
+        state.selectedWeek = state.meta?.current_week_start || snapWeekMonday(today);
+      } else {
+        state.selectedWeek = state.meta?.previous_week_start || state.meta?.week_start || "2026-12-21";
+      }
       state.feedbackStation = state.selectedStation;
       state.ratedMeals = { breakfast: false, lunch: false, dinner: false };
       state.view = res.user.allowed_views[0] || "today";
@@ -204,8 +213,17 @@ function bindSignInEvents() {
       state.menuResult = null;
       state.menuSavedStatus = null;
       state.menuDirty = false;
+      state.editingMealId = null;
       state.mealPhoto = "";
       state.purchasePhoto = "";
+      const today = state.meta?.today || "2026-12-29";
+      state.attDate = today;
+      state.mealDate = today;
+      if (["station_in_charge", "cook"].includes(res.user.role)) {
+        state.selectedWeek = state.meta?.current_week_start || snapWeekMonday(today);
+      } else {
+        state.selectedWeek = state.meta?.previous_week_start || state.meta?.week_start || "2026-12-21";
+      }
       state.feedbackStation = state.selectedStation;
       state.view = res.user.allowed_views[0] || "today";
       renderApp();
@@ -300,7 +318,7 @@ async function viewAttendance(root) {
       </div>
       ${stationPickerBar(sid, "att-st-sel")}
     </div>
-    ${renderWeekFilterBar(state.selectedWeek)}
+    ${renderWeekFilterBar(snapWeekMonday(data.date), { hideDatePicker: true })}
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "daily" ? "active" : ""}" id="att-tab-daily">Daily attendance</button>
       <button type="button" class="tab-btn ${tab === "correction" ? "active" : ""}" id="att-tab-corr">Request a correction</button>
@@ -321,7 +339,14 @@ async function viewAttendance(root) {
         <div class="form-grid" style="margin-bottom:14px;">
           <div class="form-row" style="margin-bottom:0;">
             <label for="att-date">Date</label>
-            <input type="date" id="att-date" value="${esc(data.date)}" />
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="week-step-group" role="group" aria-label="Step attendance date">
+                <button type="button" class="week-step-btn" id="att-prev-day" title="Previous day">‹</button>
+                <input type="date" id="att-date" value="${esc(data.date)}" style="border:0;height:30px;padding:2px 8px;width:142px;" />
+                <button type="button" class="week-step-btn" id="att-next-day" title="Next day">›</button>
+              </div>
+              ${data.date !== (state.meta?.today || "2026-12-29") ? `<button type="button" class="btn btn-secondary btn-sm" id="att-today-btn">Today (${esc(fmtShortDate(state.meta?.today || "2026-12-29"))})</button>` : ""}
+            </div>
           </div>
           <label class="check-line" style="margin:0;padding-bottom:8px;">
             <input type="checkbox" id="att-count-td" ${data.count_temp_duty ? "checked" : ""} ${data.locked || !canEdit ? "disabled" : ""} />
@@ -367,11 +392,19 @@ async function viewAttendance(root) {
         <div class="table-wrap"><table><thead><tr><th>Person</th><th>Old status</th><th>Approval</th><th>Entered by</th></tr></thead>
         <tbody>${data.history.map((h) => `<tr><td>${esc(h.person_id)}</td><td>${esc(h.status)}</td><td>${esc(h.approval_no || "—")}</td><td class="subtle">${esc(h.entered_by)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
     `;
-    document.getElementById("att-date").onchange = (e) => {
-      state.attDate = e.target.value;
-      if (state.attDate) state.selectedWeek = snapWeekMonday(state.attDate);
+    const setAttDateAndReload = (val) => {
+      if (!val || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return;
+      state.attDate = val;
+      state.selectedWeek = snapWeekMonday(val);
       viewAttendance(root);
     };
+    document.getElementById("att-date").onchange = (e) => setAttDateAndReload(e.target.value);
+    const attPrevBtn = document.getElementById("att-prev-day");
+    if (attPrevBtn) attPrevBtn.onclick = () => setAttDateAndReload(shiftDate(data.date, -1));
+    const attNextBtn = document.getElementById("att-next-day");
+    if (attNextBtn) attNextBtn.onclick = () => setAttDateAndReload(shiftDate(data.date, 1));
+    const attTodayBtn = document.getElementById("att-today-btn");
+    if (attTodayBtn) attTodayBtn.onclick = () => setAttDateAndReload(state.meta?.today || "2026-12-29");
 
     const recompute = () => {
       let pres = 0, td = 0, away = 0;
@@ -1714,18 +1747,34 @@ async function viewMeals(root) {
   const slotDishes = allDishes.filter((d) => d.meal_type === slot);
   const matchedPlanned = allDishes.find((d) => d.name.toLowerCase() === planned.toLowerCase()) || slotDishes[0] || allDishes[0];
 
+  const todayIso = state.meta?.today || "2026-12-29";
+  const isEditingExisting = Boolean(existing && canLog && state.editingMealId === existing.id);
+  const matchedExistingDish = existing
+    ? (allDishes.find((d) => d.name.toLowerCase() === String(existing.actual_menu || "").toLowerCase()) || matchedPlanned)
+    : matchedPlanned;
+  const initAsPlanned = isEditingExisting ? Boolean(existing.served_as_planned) : true;
+  const initServed = isEditingExisting ? existing.people_served : data.people_present;
+  const initReason = isEditingExisting ? (existing.deviation_reason || "") : "";
+  const initCustomLabel = isEditingExisting && !existing.served_as_planned ? (existing.actual_menu || "") : "";
+
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1>Log a meal</h1>
-        <p>Logging a meal automatically deducts the ingredients used from stock and updates your stock value balance.</p>
+        <p>Logging or updating a meal automatically updates ingredient deductions and your stock value balance.</p>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-        <input type="date" id="ml-date" value="${esc(data.date)}" style="width:148px;" aria-label="Meal date" />
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <label for="ml-date" class="subtle" style="font-weight:600;margin:0;">Meal date</label>
+        <div class="week-step-group" role="group" aria-label="Step meal date">
+          <button type="button" class="week-step-btn" id="ml-prev-day" title="Previous day">‹</button>
+          <input type="date" id="ml-date" value="${esc(data.date)}" style="border:0;height:30px;padding:2px 8px;width:142px;" aria-label="Meal date" />
+          <button type="button" class="week-step-btn" id="ml-next-day" title="Next day">›</button>
+        </div>
+        ${data.date !== todayIso ? `<button type="button" class="btn btn-secondary btn-sm" id="ml-today-btn">Today (${esc(fmtShortDate(todayIso))})</button>` : ""}
         <div class="subtle">Present: <strong>${data.people_present}</strong> ${data.attendance_locked ? '<span style="color:var(--ok);font-weight:600;">(saved attendance)</span>' : '<span style="color:var(--warn);font-weight:600;">(full roster)</span>'}</div>
       </div>
     </div>
-    ${renderWeekFilterBar(snapWeekMonday(data.date))}
+    ${renderWeekFilterBar(snapWeekMonday(data.date), { hideDatePicker: true })}
     <div class="kpi-grid">
       <div class="kpi teal"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">Updates immediately when meal is saved</div></div>
       <div class="kpi amber"><div class="kpi-label">Meal stock consumed</div><div class="kpi-val">${fmtRs(b.meal_stock_cost || 0)}</div><div class="kpi-sub">${data.logs.length} of 3 meals logged on ${esc(data.date)}</div></div>
@@ -1740,9 +1789,15 @@ async function viewMeals(root) {
           </button>`).join("")}
       </div>
 
-      ${existing ? `
-        <div class="banner green">✓ ${slot.toUpperCase()} already logged for ${esc(data.date)} — ${existing.people_served} served (${esc(existing.actual_menu)}). Stock value deducted: <strong>${fmtRs(existing.meal_stock_cost || 0)}</strong>.
-        ${existing.photo_reused_flag ? `<br><span class="st-text st-red">▲ Photo fingerprint matched an earlier upload.</span>` : ""}</div>
+      ${existing && !isEditingExisting ? `
+        <div class="banner green" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            ✓ ${slot.toUpperCase()} logged for ${esc(data.date)} — ${existing.people_served} served (${esc(existing.actual_menu)}). Stock value deducted: <strong>${fmtRs(existing.meal_stock_cost || 0)}</strong>.
+            ${existing.deviation_reason ? `<br><span class="subtle">Change reason: ${esc(existing.deviation_reason)}</span>` : ""}
+            ${existing.photo_reused_flag ? `<br><span class="st-text st-red">▲ Photo fingerprint matched an earlier upload.</span>` : ""}
+          </div>
+          ${canLog ? `<button type="button" class="btn btn-secondary btn-sm" id="ml-edit-btn">Edit / update ${slot}</button>` : ""}
+        </div>
         ${(existing.stock_deductions || []).length ? `
           <div class="card-title" style="margin-top:12px;">Stock deducted for this meal</div>
           <div class="table-wrap"><table>
@@ -1750,7 +1805,8 @@ async function viewMeals(root) {
             <tbody>${existing.stock_deductions.map((d) => `<tr><td><strong>${esc(d.item_name)}</strong></td><td class="num">${d.qty_used} ${esc(d.unit)}</td><td class="num st-red">−${fmtRs(d.total_cost)}</td></tr>`).join("")}</tbody>
           </table></div>` : ""}
       ` : `
-        <div class="card-title"><span class="step-num">2</span> What was served for ${slot}?</div>
+        <div class="card-title"><span class="step-num">2</span> ${isEditingExisting ? `Update ${slot} for ${esc(fmtShortDate(data.date))}` : `What was served for ${slot}?`}</div>
+        ${isEditingExisting ? `<div class="banner amber">Editing saved entry for <strong>${esc(data.date)}</strong>. Saving recalculates ingredient deductions and records the change in the audit trail.</div>` : ""}
         ${(() => {
           const pm = data.planned_menu || {};
           if (pm.status === "approved" && !pm.is_fallback) {
@@ -1765,45 +1821,83 @@ async function viewMeals(root) {
           return `<div class="banner info"><strong>Default menu (no HQ-approved menu saved yet):</strong> ${esc(planned)}</div>`;
         })()}
         <div class="radio-row">
-          <label class="radio-label"><input type="radio" name="ml-plan" value="yes" checked /> Yes, as planned</label>
-          <label class="radio-label"><input type="radio" name="ml-plan" value="no" /> No, it was different</label>
+          <label class="radio-label"><input type="radio" name="ml-plan" value="yes" ${initAsPlanned ? "checked" : ""} /> Yes, as planned</label>
+          <label class="radio-label"><input type="radio" name="ml-plan" value="no" ${!initAsPlanned ? "checked" : ""} /> No, it was different</label>
         </div>
-        <div id="ml-dev-fields" class="hidden form-grid">
+        <div id="ml-dev-fields" class="${initAsPlanned ? "hidden" : ""} form-grid">
           <div class="form-row"><label for="ml-dish">Select dish served (for exact stock deduction)</label>
-            <select id="ml-dish">${allDishes.map((d) => `<option value="${esc(d.id)}" ${matchedPlanned && d.id === matchedPlanned.id ? "selected" : ""}>[${esc(d.meal_type)}] ${esc(d.name)}</option>`).join("")}</select>
+            <select id="ml-dish">${allDishes.map((d) => `<option value="${esc(d.id)}" ${matchedExistingDish && d.id === matchedExistingDish.id ? "selected" : ""}>[${esc(d.meal_type)}] ${esc(d.name)}</option>`).join("")}</select>
           </div>
-          <div class="form-row"><label for="ml-actual">Actual menu label (optional override)</label><input type="text" id="ml-actual" placeholder="Leave blank to use selected dish" /></div>
-          <div class="form-row"><label for="ml-reason">Reason for change</label><input type="text" id="ml-reason" placeholder="e.g. Fresh chicken delayed" /></div>
+          <div class="form-row"><label for="ml-actual">Actual menu label (optional override)</label><input type="text" id="ml-actual" value="${esc(initCustomLabel)}" placeholder="Leave blank to use selected dish" /></div>
+          <div class="form-row"><label for="ml-reason">Reason for change</label><input type="text" id="ml-reason" value="${esc(initReason)}" placeholder="e.g. Fresh chicken delayed" /></div>
         </div>
         <div class="card-title" style="margin-top:10px;"><span class="step-num">3</span> How many people ate?</div>
         <div class="form-row" style="max-width:220px;">
-          <input type="number" id="ml-served" value="${data.people_present}" min="1" />
-          <div id="ml-hc-warn" class="subtle">Matches present headcount (${data.people_present}).</div>
+          <input type="number" id="ml-served" value="${initServed}" min="1" />
+          <div id="ml-hc-warn" class="subtle">${initServed === data.people_present ? `Matches present headcount (${data.people_present}).` : `Present headcount for ${esc(data.date)} is ${data.people_present}.`}</div>
         </div>
         <div id="ml-deduct-preview" class="banner teal" style="margin-top:10px;"></div>
-        <div class="card-title" style="margin-top:10px;"><span class="step-num">4</span> Photo of the food (proof)</div>
+        <div class="card-title" style="margin-top:10px;"><span class="step-num">4</span> Photo of the food (proof${isEditingExisting ? " — optional update" : ""})</div>
         <input type="file" id="ml-photo" accept="image/*" />
         ${state.mealPhoto ? `<img src="${esc(state.mealPhoto)}" class="photo-preview" alt="Meal preview" />` : ""}
         <div id="ml-msg"></div>
-        <button type="button" class="btn btn-primary" id="ml-save-btn" style="margin-top:12px;" ${canLog ? "" : "disabled"}>Save ${slot} &amp; deduct stock</button>
+        <div class="btn-group" style="margin-top:12px;">
+          <button type="button" class="btn btn-primary" id="ml-save-btn" ${canLog ? "" : "disabled"}>${isEditingExisting ? `Save changes to ${slot}` : `Save ${slot} & deduct stock`}</button>
+          ${isEditingExisting ? `<button type="button" class="btn btn-secondary" id="ml-cancel-edit-btn">Cancel</button>` : ""}
+        </div>
       `}
     </div>
   `;
-  bindWeekFilterBar(root, () => viewMeals(root));
-  const mlDateEl = document.getElementById("ml-date");
-  if (mlDateEl) mlDateEl.onchange = (e) => {
-    if (e.target.value) {
-      state.mealDate = e.target.value;
-      state.selectedWeek = snapWeekMonday(e.target.value);
-      viewMeals(root);
-    }
+  bindWeekFilterBar(root, () => {
+    state.editingMealId = null;
+    state.mealPhoto = "";
+    viewMeals(root);
+  });
+  const setMealDateAndReload = (val) => {
+    if (!val || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return;
+    state.mealDate = val;
+    state.selectedWeek = snapWeekMonday(val);
+    state.editingMealId = null;
+    state.mealPhoto = "";
+    viewMeals(root);
   };
-  root.querySelectorAll("[data-slot]").forEach((b) => { b.onclick = () => { state.mealSlot = b.getAttribute("data-slot"); viewMeals(root); }; });
-  if (!existing) {
+  const mlDateEl = document.getElementById("ml-date");
+  if (mlDateEl) mlDateEl.onchange = (e) => setMealDateAndReload(e.target.value);
+  const mlPrevBtn = document.getElementById("ml-prev-day");
+  if (mlPrevBtn) mlPrevBtn.onclick = () => setMealDateAndReload(shiftDate(data.date, -1));
+  const mlNextBtn = document.getElementById("ml-next-day");
+  if (mlNextBtn) mlNextBtn.onclick = () => setMealDateAndReload(shiftDate(data.date, 1));
+  const mlTodayBtn = document.getElementById("ml-today-btn");
+  if (mlTodayBtn) mlTodayBtn.onclick = () => setMealDateAndReload(todayIso);
+  root.querySelectorAll("[data-slot]").forEach((b) => {
+    b.onclick = () => {
+      state.mealSlot = b.getAttribute("data-slot");
+      state.editingMealId = null;
+      state.mealPhoto = "";
+      viewMeals(root);
+    };
+  });
+
+  const editBtn = document.getElementById("ml-edit-btn");
+  if (editBtn && existing) {
+    editBtn.onclick = () => {
+      state.editingMealId = existing.id;
+      state.mealPhoto = "";
+      viewMeals(root);
+    };
+  }
+
+  if (!existing || isEditingExisting) {
+    const cancelBtn = document.getElementById("ml-cancel-edit-btn");
+    if (cancelBtn) cancelBtn.onclick = () => {
+      state.editingMealId = null;
+      state.mealPhoto = "";
+      viewMeals(root);
+    };
     const updatePreview = () => {
       const asPlanned = document.querySelector('input[name="ml-plan"]:checked').value === "yes";
       const dishSel = document.getElementById("ml-dish");
-      const dish = asPlanned ? matchedPlanned : (allDishes.find((d) => d.id === dishSel.value) || matchedPlanned);
+      const dish = asPlanned ? matchedPlanned : (allDishes.find((d) => d.id === dishSel.value) || matchedExistingDish);
       const served = Number(document.getElementById("ml-served").value) || 0;
       const box = document.getElementById("ml-deduct-preview");
       if (!dish || served <= 0) { box.innerHTML = ""; return; }
@@ -1846,20 +1940,21 @@ async function viewMeals(root) {
       const chosenDish = allDishes.find((d) => d.id === chosenDishId);
       const customLabel = asPlanned ? "" : (document.getElementById("ml-actual").value.trim() || (chosenDish ? chosenDish.name : ""));
       try {
-        const res = await api("/api/meals", {
-          method: "POST",
-          body: {
-            station_id: sid,
-            date: data.date,
-            meal_type: slot,
-            served_as_planned: asPlanned,
-            dish_id: chosenDishId,
-            actual_menu: customLabel,
-            deviation_reason: asPlanned ? "" : document.getElementById("ml-reason").value.trim(),
-            people_served: Number(document.getElementById("ml-served").value),
-            photo_data: state.mealPhoto,
-          },
-        });
+        const payload = {
+          station_id: sid,
+          date: data.date,
+          meal_type: slot,
+          served_as_planned: asPlanned,
+          dish_id: chosenDishId,
+          actual_menu: customLabel,
+          deviation_reason: asPlanned ? "" : document.getElementById("ml-reason").value.trim(),
+          people_served: Number(document.getElementById("ml-served").value),
+          photo_data: state.mealPhoto,
+        };
+        const res = isEditingExisting
+          ? await api(`/api/meals/${existing.id}`, { method: "PATCH", body: payload })
+          : await api("/api/meals", { method: "POST", body: payload });
+        state.editingMealId = null;
         state.mealPhoto = "";
         toast(res.message, res.photo_reused || res.headcount_flag ? "warn" : "ok");
         viewMeals(root);

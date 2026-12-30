@@ -364,6 +364,9 @@ class MMASHandler(BaseHTTPRequestHandler):
                 return self._api_meals_get(qs)
             if method == "POST" and path == "/api/meals":
                 return self._api_meals_post()
+            m = re.match(r"^/api/meals/(\d+)$", path)
+            if method == "PATCH" and m:
+                return self._api_meals_update(int(m.group(1)))
 
             if method == "GET" and path == "/api/sunday-count":
                 return self._api_sunday_count_get(qs)
@@ -1769,6 +1772,41 @@ class MMASHandler(BaseHTTPRequestHandler):
         meal_log_id = cur.lastrowid
 
         # Match dish ingredients for exact stock & value deduction
+        deductions, total_meal_cost = self._apply_meal_stock_deductions(
+            conn, sid, date_str, meal_log_id, meal_type, dish_id, actual_menu, people_served, now,
+        )
+
+        conn.commit()
+        budget_after = compute_station_budget(sid, week_start=snap_to_monday(date_str))
+        hc_var = abs(people_served - people_present) / max(1, people_present) > 0.15
+        log_audit_trail(user["name"], user["role"], sid, "log_meal", "meal_logs", f"Logged {meal_type} ({people_served} served, {actual_menu}) — deducted {len(deductions)} stock item(s), Rs {round(total_meal_cost):,} value{' [deviation]' if not served_as_planned else ''}{' [photo reused]' if photo_reused else ''}", f"DEV-{sid}-{'SI' if user['role'] == 'station_in_charge' else 'COOK'}")
+        msg = f"{meal_type.title()} saved ({people_served} served). Deducted {len(deductions)} stock item(s) worth Rs {round(total_meal_cost):,}."
+        if photo_reused:
+            msg += " Flagged: photo matches an earlier upload."
+        if hc_var:
+            msg += f" Notice: headcount differs >15% from present staff ({people_present})."
+        return self._send_json(201, {
+            "ok": True,
+            "photo_reused": bool(photo_reused),
+            "headcount_flag": hc_var,
+            "stock_deductions": deductions,
+            "total_meal_cost": round(total_meal_cost, 2),
+            "budget": budget_after,
+            "message": msg,
+        })
+
+    def _apply_meal_stock_deductions(
+        self,
+        conn: Any,
+        sid: str,
+        date_str: str,
+        meal_log_id: int,
+        meal_type: str,
+        dish_id: str,
+        actual_menu: str,
+        people_served: int,
+        now: str,
+    ) -> tuple[list[dict[str, Any]], float]:
         matched_dish = None
         if dish_id:
             matched_dish = conn.execute("SELECT * FROM dishes WHERE id = ?", (dish_id,)).fetchone()
@@ -1777,7 +1815,10 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not matched_dish:
             matched_dish = conn.execute("SELECT * FROM dishes WHERE meal_type = ? ORDER BY ABS(cost_rs - 130) ASC LIMIT 1", (meal_type,)).fetchone()
 
-        food_meta = {r["id"]: {"name": r["name"], "unit": r["unit"], "standard_price": float(r["standard_price"])} for r in conn.execute("SELECT id, name, unit, standard_price FROM food_items").fetchall()}
+        food_meta = {
+            r["id"]: {"name": r["name"], "unit": r["unit"], "standard_price": float(r["standard_price"])}
+            for r in conn.execute("SELECT id, name, unit, standard_price FROM food_items").fetchall()
+        }
         deductions: list[dict[str, Any]] = []
         total_meal_cost = 0.0
         if matched_dish:
@@ -1796,22 +1837,106 @@ class MMASHandler(BaseHTTPRequestHandler):
                     (sid, date_str, meal_log_id, iid, q_used, u_cost, t_cost, actual_menu, people_served, now),
                 )
                 deductions.append({"item_id": iid, "item_name": fm["name"], "unit": fm["unit"], "qty_used": q_used, "total_cost": t_cost})
+        return deductions, round(total_meal_cost, 2)
 
+    def _api_meals_update(self, meal_id: int) -> None:
+        user = self._require_auth(("station_in_charge", "cook"))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM meal_logs WHERE id = ?", (meal_id,)).fetchone()
+        if not row:
+            return self._send_error(404, "Meal log not found.")
+        sid = row["station_id"]
+        if user.get("station_id") and sid != user["station_id"]:
+            return self._send_error(403, "You can only edit meals for your own station.")
+
+        date_str = row["date"]
+        meal_type = row["meal_type"]
+        old_menu = row["actual_menu"]
+        old_served = int(row["people_served"])
+        planned_menu = row["planned_menu"]
+
+        served_as_planned = 1 if body.get("served_as_planned", bool(row["served_as_planned"])) else 0
+        actual_menu = sanitize_str(body.get("actual_menu"), 200)
+        deviation_reason = sanitize_str(body.get("deviation_reason"), 240)
+        dish_id = sanitize_str(body.get("dish_id"), 20)
+        photo_data = body.get("photo_data") if isinstance(body.get("photo_data"), str) else ""
+        if len(photo_data) > 4_000_000:
+            return self._send_error(400, "Photo is too large.")
+        try:
+            people_served = int(body.get("people_served"))
+        except Exception:
+            return self._send_error(400, "Enter number of people served.")
+        if people_served <= 0:
+            return self._send_error(400, "People served must be at least 1.")
+
+        if not served_as_planned:
+            if not actual_menu and dish_id:
+                drow = conn.execute("SELECT name FROM dishes WHERE id = ?", (dish_id,)).fetchone()
+                if drow:
+                    actual_menu = drow["name"]
+            if not actual_menu or not deviation_reason:
+                return self._send_error(400, "Enter what was actually served and the reason for the change.")
+        else:
+            actual_menu = planned_menu
+            deviation_reason = ""
+
+        people_present = _get_present_headcount(sid, date_str)
+        now = now_utc_iso()
+        photo_hash = row["photo_hash"]
+        photo_reused = int(row["photo_reused_flag"] or 0)
+        new_photo_data = row["photo_data"]
+        if photo_data:
+            new_photo_data = photo_data
+            photo_hash = sha256_hex(photo_data)
+            existing_ph = conn.execute(
+                "SELECT context FROM photo_registry WHERE photo_hash = ?", (photo_hash,),
+            ).fetchone()
+            if existing_ph and existing_ph["context"] != f"meal_log:{date_str}:{meal_type}":
+                photo_reused = 1
+            elif not existing_ph:
+                photo_reused = 0
+                conn.execute("INSERT INTO photo_registry VALUES (?,?,?,?)", (photo_hash, sid, f"meal_log:{date_str}:{meal_type}", now))
+
+        conn.execute(
+            """
+            UPDATE meal_logs
+            SET served_as_planned = ?, actual_menu = ?, deviation_reason = ?,
+                people_served = ?, people_present = ?, photo_data = ?,
+                photo_hash = ?, photo_reused_flag = ?
+            WHERE id = ?
+            """,
+            (served_as_planned, actual_menu, deviation_reason or None, people_served, people_present, new_photo_data, photo_hash, photo_reused, meal_id),
+        )
+        conn.execute("DELETE FROM stock_usage_logs WHERE meal_log_id = ?", (meal_id,))
+        deductions, total_meal_cost = self._apply_meal_stock_deductions(
+            conn, sid, date_str, meal_id, meal_type, dish_id, actual_menu, people_served, now,
+        )
         conn.commit()
+
         budget_after = compute_station_budget(sid, week_start=snap_to_monday(date_str))
         hc_var = abs(people_served - people_present) / max(1, people_present) > 0.15
-        log_audit_trail(user["name"], user["role"], sid, "log_meal", "meal_logs", f"Logged {meal_type} ({people_served} served, {actual_menu}) — deducted {len(deductions)} stock item(s), Rs {round(total_meal_cost):,} value{' [deviation]' if not served_as_planned else ''}{' [photo reused]' if photo_reused else ''}", f"DEV-{sid}-{'SI' if user['role'] == 'station_in_charge' else 'COOK'}")
-        msg = f"{meal_type.title()} saved ({people_served} served). Deducted {len(deductions)} stock item(s) worth Rs {round(total_meal_cost):,}."
+        log_audit_trail(
+            user["name"], user["role"], sid, "update_meal", "meal_logs",
+            f"Updated {meal_type} on {date_str}: '{old_menu}' ({old_served}) -> '{actual_menu}' ({people_served}), stock value Rs {round(total_meal_cost):,}",
+            f"DEV-{sid}-{'SI' if user['role'] == 'station_in_charge' else 'COOK'}",
+        )
+        msg = f"Updated {meal_type} on {date_str} ({people_served} served). Recalculated {len(deductions)} stock item(s) worth Rs {round(total_meal_cost):,}."
         if photo_reused:
             msg += " Flagged: photo matches an earlier upload."
         if hc_var:
             msg += f" Notice: headcount differs >15% from present staff ({people_present})."
-        return self._send_json(201, {
+        return self._send_json(200, {
             "ok": True,
+            "meal_id": meal_id,
             "photo_reused": bool(photo_reused),
             "headcount_flag": hc_var,
             "stock_deductions": deductions,
-            "total_meal_cost": round(total_meal_cost, 2),
+            "total_meal_cost": total_meal_cost,
             "budget": budget_after,
             "message": msg,
         })
