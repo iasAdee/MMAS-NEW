@@ -7,21 +7,28 @@ import urllib.request
 from typing import Any
 
 from .db import DAILY_MESS_RATE, get_conn
-from .security import now_utc_iso, today_iso, week_monday_iso
+from .security import add_days, now_utc_iso, snap_to_monday, today_iso, week_monday_iso
 
 
-def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
+def compute_stock_ledger(station_id: str, as_of_date: str | None = None) -> list[dict[str, Any]]:
     conn = get_conn()
     st = conn.execute("SELECT personnel_count FROM stations WHERE id = ?", (station_id,)).fetchone()
     headcount = int(st["personnel_count"]) if st else 40
 
     items = conn.execute("SELECT * FROM food_items ORDER BY is_bulk_ration DESC, name ASC").fetchall()
     base_map = {r["item_id"]: float(r["opening_qty"]) for r in conn.execute("SELECT item_id, opening_qty FROM stock_baseline WHERE station_id = ?", (station_id,)).fetchall()}
-    del_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_weighed) as t FROM ration_deliveries WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
-    pur_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM purchases WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
-    usage_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_used) as t FROM stock_usage_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
-    waste_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM waste_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
+    if as_of_date:
+        del_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_weighed) as t FROM ration_deliveries WHERE station_id = ? AND date <= ? GROUP BY item_id", (station_id, as_of_date)).fetchall()}
+        pur_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM purchases WHERE station_id = ? AND date <= ? GROUP BY item_id", (station_id, as_of_date)).fetchall()}
+        usage_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_used) as t FROM stock_usage_logs WHERE station_id = ? AND date <= ? GROUP BY item_id", (station_id, as_of_date)).fetchall()}
+        waste_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM waste_logs WHERE station_id = ? AND date <= ? GROUP BY item_id", (station_id, as_of_date)).fetchall()}
+    else:
+        del_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_weighed) as t FROM ration_deliveries WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
+        pur_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM purchases WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
+        usage_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty_used) as t FROM stock_usage_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
+        waste_map = {r["item_id"]: float(r["t"] or 0) for r in conn.execute("SELECT item_id, SUM(qty) as t FROM waste_logs WHERE station_id = ? GROUP BY item_id", (station_id,)).fetchall()}
 
+    # If a week end date is requested, compute norm variance on daily average across 7 days vs daily_need
     out: list[dict[str, Any]] = []
     for item in items:
         iid = item["id"]
@@ -43,7 +50,8 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
         else:
             status, label = "enough", "Enough"
 
-        norm_var = round(((food_used - daily_need) / daily_need) * 100, 1) if food_used > 0 else 0.0
+        avg_daily_used = food_used / 7.0 if as_of_date else food_used
+        norm_var = round(((avg_daily_used - daily_need) / daily_need) * 100, 1) if food_used > 0 else 0.0
         out.append({
             "item_id": iid,
             "name": item["name"],
@@ -67,20 +75,35 @@ def compute_stock_ledger(station_id: str) -> list[dict[str, Any]]:
     return out
 
 
-def compute_station_budget(station_id: str) -> dict[str, Any]:
+def compute_station_budget(station_id: str, week_start: str | None = None) -> dict[str, Any]:
     conn = get_conn()
     st = conn.execute("SELECT opening_cash_balance FROM stations WHERE id = ?", (station_id,)).fetchone()
-    opening_balance = float(st["opening_cash_balance"]) if st else 143200.0
-    funds_allocated = float(conn.execute("SELECT COALESCE(SUM(released_amount), 0) FROM fund_releases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
-    total_purchases = float(conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM purchases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
-    meal_stock_cost = float(conn.execute("SELECT COALESCE(SUM(total_cost), 0) FROM stock_usage_logs WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+    base_opening = float(st["opening_cash_balance"]) if st else 14500.0
+
+    if week_start:
+        wk = snap_to_monday(week_start)
+        wk_end = add_days(wk, 6)
+        prior_funds = float(conn.execute("SELECT COALESCE(SUM(released_amount), 0) FROM fund_releases WHERE station_id = ? AND week_start < ?", (station_id, wk)).fetchone()[0] or 0)
+        prior_purchases = float(conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM purchases WHERE station_id = ? AND date < ?", (station_id, wk)).fetchone()[0] or 0)
+        opening_balance = round(base_opening + prior_funds - prior_purchases, 2)
+        funds_allocated = float(conn.execute("SELECT COALESCE(SUM(released_amount), 0) FROM fund_releases WHERE station_id = ? AND week_start = ?", (station_id, wk)).fetchone()[0] or 0)
+        total_purchases = float(conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM purchases WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchone()[0] or 0)
+        meal_stock_cost = float(conn.execute("SELECT COALESCE(SUM(total_cost), 0) FROM stock_usage_logs WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchone()[0] or 0)
+        ledger = compute_stock_ledger(station_id, as_of_date=wk_end)
+    else:
+        opening_balance = base_opening
+        funds_allocated = float(conn.execute("SELECT COALESCE(SUM(released_amount), 0) FROM fund_releases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+        total_purchases = float(conn.execute("SELECT COALESCE(SUM(total_amount), 0) FROM purchases WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+        meal_stock_cost = float(conn.execute("SELECT COALESCE(SUM(total_cost), 0) FROM stock_usage_logs WHERE station_id = ?", (station_id,)).fetchone()[0] or 0)
+        ledger = compute_stock_ledger(station_id)
+
     total_allocated = round(opening_balance + funds_allocated, 2)
     remaining_budget = round(total_allocated - total_purchases, 2)
-    ledger = compute_stock_ledger(station_id)
     current_stock_value = round(sum(float(x["stock_value"]) for x in ledger), 2)
     bulk_stock_value = round(sum(float(x["stock_value"]) for x in ledger if x["is_bulk_ration"]), 2)
     return {
         "station_id": station_id,
+        "week_start": snap_to_monday(week_start) if week_start else None,
         "opening_balance": round(opening_balance, 2),
         "funds_allocated": round(funds_allocated, 2),
         "total_allocated": total_allocated,
@@ -92,16 +115,35 @@ def compute_station_budget(station_id: str) -> dict[str, Any]:
     }
 
 
-def compute_warning_score(station_id: str) -> dict[str, Any]:
+def compute_warning_score(station_id: str, week_start: str | None = None) -> dict[str, Any]:
     conn = get_conn()
+    wk = snap_to_monday(week_start) if week_start else None
+    wk_end = add_days(wk, 6) if wk else None
     st = conn.execute("SELECT id, name, short_name FROM stations WHERE id = ?", (station_id,)).fetchone()
-    purchases = conn.execute("SELECT * FROM purchases WHERE station_id = ?", (station_id,)).fetchall()
-    deliveries = conn.execute("SELECT * FROM ration_deliveries WHERE station_id = ?", (station_id,)).fetchall()
-    meal_logs = conn.execute("SELECT * FROM meal_logs WHERE station_id = ?", (station_id,)).fetchall()
-    counts = conn.execute("SELECT * FROM sunday_counts WHERE station_id = ? ORDER BY week_start DESC", (station_id,)).fetchall()
-    feedback = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ?", (station_id,)).fetchall()
-    sync_flags = conn.execute("SELECT is_late, is_future_clock FROM sync_logs WHERE station_id = ?", (station_id,)).fetchall()
-    stock = compute_stock_ledger(station_id)
+    if wk and wk_end:
+        purchases = conn.execute("SELECT * FROM purchases WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchall()
+        deliveries = conn.execute("SELECT * FROM ration_deliveries WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchall()
+        meal_logs = conn.execute("SELECT * FROM meal_logs WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchall()
+        counts = conn.execute("SELECT * FROM sunday_counts WHERE station_id = ? AND week_start = ?", (station_id, wk)).fetchall()
+        feedback = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ? AND date BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchall()
+        sync_flags = conn.execute("SELECT is_late, is_future_clock, status FROM sync_logs WHERE station_id = ? AND substr(received_at, 1, 10) BETWEEN ? AND ?", (station_id, wk, wk_end)).fetchall()
+        # Use weekly consumption strictly within wk..wk_end for Check 9
+        stock = compute_stock_ledger(station_id, as_of_date=wk_end)
+        week_usage_map = {
+            r["item_id"]: float(r["t"] or 0)
+            for r in conn.execute("SELECT item_id, SUM(qty_used) as t FROM stock_usage_logs WHERE station_id = ? AND date BETWEEN ? AND ? GROUP BY item_id", (station_id, wk, wk_end)).fetchall()
+        }
+        has_any_activity = bool(purchases or deliveries or meal_logs or counts or feedback or sync_flags)
+    else:
+        purchases = conn.execute("SELECT * FROM purchases WHERE station_id = ?", (station_id,)).fetchall()
+        deliveries = conn.execute("SELECT * FROM ration_deliveries WHERE station_id = ?", (station_id,)).fetchall()
+        meal_logs = conn.execute("SELECT * FROM meal_logs WHERE station_id = ?", (station_id,)).fetchall()
+        counts = conn.execute("SELECT * FROM sunday_counts WHERE station_id = ? ORDER BY week_start DESC", (station_id,)).fetchall()
+        feedback = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ?", (station_id,)).fetchall()
+        sync_flags = conn.execute("SELECT is_late, is_future_clock, status FROM sync_logs WHERE station_id = ?", (station_id,)).fetchall()
+        stock = compute_stock_ledger(station_id)
+        week_usage_map = {}
+        has_any_activity = True
 
     checks: list[dict[str, Any]] = []
 
@@ -147,9 +189,20 @@ def compute_warning_score(station_id: str) -> dict[str, Any]:
     r8 = (top_share - 0.5) * 2.0 if (len(purchases) >= 3 and top_share > 0.7) else 0
     add_check(8, "Single-shop concentration", 6, r8, f"One supplier accounts for {round(top_share * 100)}% of spending" if r8 > 0 else "Spending distributed across suppliers")
 
-    max_norm = max((abs(float(i["norm_variance_pct"])) for i in stock), default=0.0)
-    r9 = (max_norm - 5.0) / 10.0 if max_norm > 8 else 0
-    add_check(9, "Food used per meal vs norm", 5, r9, f"Peak staple usage variance is {max_norm:.1f}% vs 31-station norm" if r9 > 0 else "Consumption close to station average")
+    if wk and not week_usage_map:
+        max_norm = 0.0
+    else:
+        max_norm = max(
+            (
+                ((week_usage_map.get(i["item_id"], 0.0) / 7.0) - i["daily_need"]) / i["daily_need"] * 100
+                if (wk and week_usage_map.get(i["item_id"], 0.0) > 0 and i["daily_need"] > 0)
+                else (float(i["norm_variance_pct"]) if not wk else 0.0)
+                for i in stock
+            ),
+            default=0.0,
+        )
+    r9 = min(1.0, (max_norm - 25.0) / 40.0) if max_norm > 25 else 0
+    add_check(9, "Food used per meal vs norm", 5, r9, f"Peak staple usage is +{max_norm:.1f}% above daily norm" if r9 > 0 else "Consumption within daily norm")
 
     devs = [m for m in meal_logs if m["served_as_planned"] == 0]
     r10 = len(devs) / len(meal_logs) if meal_logs else 0
@@ -173,8 +226,19 @@ def compute_warning_score(station_id: str) -> dict[str, Any]:
     add_check(13, "Late uploads or future clock", 4, r13, f"{len(bad_syncs)} offline entry flagged for delay or clock skew" if r13 > 0 else "Sync timestamps within signal threshold")
 
     missed = [c for c in counts if c["on_time"] == 0]
-    r14 = 0.5 if not counts else (0.75 if missed else 0.0)
-    add_check(14, "Late/missed weekly count", 4, r14, "Sunday cash/stock count was late or pending" if r14 > 0 else "Sunday counts completed on time")
+    if wk and not has_any_activity:
+        r14 = 0.0
+        reason14 = "Week in progress — no activity logged yet"
+    elif not counts:
+        r14 = 0.5 if (wk is None or wk < snap_to_monday(today_iso())) else 0.0
+        reason14 = "Sunday count pending" if r14 > 0 else "Week in progress — Sunday count due end of week"
+    elif missed:
+        r14 = 0.75
+        reason14 = "Sunday cash/stock count was submitted late"
+    else:
+        r14 = 0.0
+        reason14 = "Sunday counts completed on time"
+    add_check(14, "Late/missed weekly count", 4, r14, reason14)
 
     score = sum(c["points"] for c in checks)
     level = "High" if score >= 22 else ("Medium" if score >= 9 else "Low")
@@ -184,6 +248,7 @@ def compute_warning_score(station_id: str) -> dict[str, Any]:
         "station_id": st["id"],
         "station_name": st["name"],
         "short_name": st["short_name"],
+        "week_start": wk,
         "score": score,
         "level": level,
         "checks": checks,
@@ -191,61 +256,88 @@ def compute_warning_score(station_id: str) -> dict[str, Any]:
     }
 
 
-def compute_all_warning_scores() -> list[dict[str, Any]]:
+def compute_all_warning_scores(week_start: str | None = None) -> list[dict[str, Any]]:
     conn = get_conn()
     ids = [r["id"] for r in conn.execute("SELECT id FROM stations ORDER BY id ASC").fetchall()]
-    return [compute_warning_score(sid) for sid in ids]
+    return [compute_warning_score(sid, week_start=week_start) for sid in ids]
 
 
-def compute_targets_and_report() -> dict[str, Any]:
+def compute_targets_and_report(week_start: str | None = None) -> dict[str, Any]:
     conn = get_conn()
     stations = conn.execute("SELECT * FROM stations ORDER BY id ASC").fetchall()
-    wk = week_monday_iso()
+    wk = snap_to_monday(week_start) if week_start else week_monday_iso()
+    wk_end = add_days(wk, 6)
 
     counts = conn.execute("SELECT on_time FROM sunday_counts WHERE week_start = ?", (wk,)).fetchall()
     t1 = round(sum(1 for c in counts if c["on_time"] == 1) / max(1, len(stations)) * 100, 1)
 
-    funds = conn.execute("SELECT person_days, daily_rate, suggested_amount FROM fund_releases").fetchall()
-    t2 = round(sum(1 for f in funds if f["person_days"] > 0 and f["suggested_amount"] == f["person_days"] * f["daily_rate"]) / max(1, len(funds)) * 100, 1) if funds else 100.0
+    funds = conn.execute("SELECT person_days, daily_rate, suggested_amount FROM fund_releases WHERE week_start = ?", (wk,)).fetchall()
+    t2 = round(sum(1 for f in funds if f["person_days"] > 0 and f["suggested_amount"] == f["person_days"] * f["daily_rate"]) / max(1, len(funds)) * 100, 1) if funds else 0.0
 
-    dels = conn.execute("SELECT checker_1, checker_2 FROM ration_deliveries").fetchall()
-    t3 = round(sum(1 for d in dels if d["checker_1"] and d["checker_2"] and d["checker_1"] != d["checker_2"]) / max(1, len(dels)) * 100, 1) if dels else 100.0
+    dels = conn.execute("SELECT checker_1, checker_2 FROM ration_deliveries WHERE date BETWEEN ? AND ?", (wk, wk_end)).fetchall()
+    t3 = round(sum(1 for d in dels if d["checker_1"] and d["checker_2"] and d["checker_1"] != d["checker_2"]) / max(1, len(dels)) * 100, 1) if dels else 0.0
 
-    purs = conn.execute("SELECT weak_proof FROM purchases").fetchall()
-    t4 = round(sum(1 for p in purs if p["weak_proof"] == 0) / max(1, len(purs)) * 100, 1) if purs else 100.0
+    purs = conn.execute("SELECT weak_proof FROM purchases WHERE date BETWEEN ? AND ?", (wk, wk_end)).fetchall()
+    t4 = round(sum(1 for p in purs if p["weak_proof"] == 0) / max(1, len(purs)) * 100, 1) if purs else 0.0
 
-    finds = conn.execute("SELECT responsible_person, deadline FROM audit_findings").fetchall()
+    finds = conn.execute("SELECT responsible_person, deadline, status FROM audit_findings WHERE week_start = ? OR (week_start IS NULL AND substr(created_at,1,10) BETWEEN ? AND ?)", (wk, wk, wk_end)).fetchall()
     t5 = round(sum(1 for f in finds if f["responsible_person"] and f["deadline"]) / max(1, len(finds)) * 100, 1) if finds else 100.0
+
+    visits_wk = conn.execute("SELECT status FROM audit_visits WHERE week_start = ? OR (week_start IS NULL AND visit_date BETWEEN ? AND ?)", (wk, wk, wk_end)).fetchall()
 
     targets = [
         {"id": "weekly_checks", "label": "Weekly checks completed on time", "actual": t1, "goal": ">= 95%", "met": t1 >= 95},
-        {"id": "funds_linked", "label": "Funds linked to approved attendance", "actual": t2, "goal": "100%", "met": t2 >= 100},
-        {"id": "ration_checked", "label": "Ration checked on receipt", "actual": t3, "goal": ">= 95%", "met": t3 >= 95},
-        {"id": "purchases_billed", "label": "Purchases with a bill", "actual": t4, "goal": ">= 95%", "met": t4 >= 95},
+        {"id": "funds_linked", "label": "Funds linked to approved attendance", "actual": t2, "goal": "100%", "met": len(funds) > 0 and t2 >= 100},
+        {"id": "ration_checked", "label": "Ration checked on receipt", "actual": t3, "goal": ">= 95%", "met": len(dels) > 0 and t3 >= 95},
+        {"id": "purchases_billed", "label": "Purchases with a bill", "actual": t4, "goal": ">= 95%", "met": len(purs) > 0 and t4 >= 95},
         {"id": "audit_assigned", "label": "Audit problems assigned", "actual": t5, "goal": "100%", "met": t5 >= 100},
     ]
 
-    score_map = {s["station_id"]: s for s in compute_all_warning_scores()}
+    score_map = {s["station_id"]: s for s in compute_all_warning_scores(week_start=wk)}
     station_rows = []
+    tot_funds = 0.0
+    tot_spent = 0.0
+    tot_pd = 0
+    tot_stock_val = 0.0
     for s in stations:
         sid = s["id"]
-        spent = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ?", (sid,)).fetchone()[0])
+        spent = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchone()[0])
         approved = float(conn.execute("SELECT COALESCE(SUM(released_amount),0) FROM fund_releases WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone()[0])
-        meals_logged = int(conn.execute("SELECT COALESCE(SUM(people_served),0) FROM meal_logs WHERE station_id = ?", (sid,)).fetchone()[0])
-        fb = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ?", (sid,)).fetchall()
+        meals_served = int(conn.execute("SELECT COALESCE(SUM(people_served),0) FROM meal_logs WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchone()[0])
+        att_pd = int(conn.execute(
+            """
+            SELECT COUNT(*) FROM attendance_records ar
+            LEFT JOIN attendance_locks al ON al.station_id = ar.station_id AND al.date = ar.date
+            WHERE ar.station_id = ? AND ar.is_current = 1 AND ar.date BETWEEN ? AND ?
+              AND (ar.status = 'Present' OR (ar.status = 'Temporary duty' AND COALESCE(al.count_temp_duty, 1) = 1))
+            """,
+            (sid, wk, wk_end),
+        ).fetchone()[0])
+        att_days = int(conn.execute("SELECT COUNT(DISTINCT date) FROM attendance_locks WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchone()[0])
+        fb = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchall()
         avg_r = round(sum(int(r["rating"]) for r in fb) / len(fb), 1) if len(fb) >= 5 else None
-        est_meals = max(meals_logged, int(s["personnel_count"]) * 3 * 6)
-        cost_per_meal = min(390, max(115, round(spent / max(1, est_meals * 0.15) if spent > 0 else DAILY_MESS_RATE / 3)))
+        meal_cost = float(conn.execute("SELECT COALESCE(SUM(total_cost),0) FROM stock_usage_logs WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchone()[0])
+        cost_per_meal = round(meal_cost / meals_served) if meals_served > 0 else 0
+        stk_val = round(sum(float(x["stock_value"]) for x in compute_stock_ledger(sid, as_of_date=wk_end)), 2)
         sc = score_map[sid]
+        tot_funds += approved
+        tot_spent += spent
+        tot_pd += att_pd
+        tot_stock_val += stk_val
         station_rows.append({
             "station_id": sid,
             "station_name": s["name"],
             "short_name": s["short_name"],
             "province": s["province"],
             "personnel_count": s["personnel_count"],
-            "meals_logged_month": est_meals,
+            "attendance_days": att_days,
+            "attendance_person_days": att_pd,
+            "meals_logged_month": meals_served,
+            "meals_served_week": meals_served,
             "funds_approved_week": approved,
             "total_spent": spent,
+            "meal_stock_cost": round(meal_cost, 2),
+            "closing_stock_value": stk_val,
             "cost_per_meal": cost_per_meal,
             "avg_rating": avg_r,
             "rating_count": len(fb),
@@ -253,8 +345,28 @@ def compute_targets_and_report() -> dict[str, Any]:
             "warning_level": sc["level"],
         })
 
-    pending_conflicts = int(conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged'").fetchone()[0])
-    return {"targets": targets, "stations": station_rows, "pending_conflicts": pending_conflicts, "generated_at": now_utc_iso()}
+    pending_conflicts = int(conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged' AND substr(received_at,1,10) BETWEEN ? AND ?", (wk, wk_end)).fetchone()[0])
+    week_has_data = bool(counts or funds or purs or dels or tot_pd > 0)
+    return {
+        "week_start": wk,
+        "week_end": wk_end,
+        "week_has_data": week_has_data,
+        "targets": targets,
+        "stations": station_rows,
+        "summary": {
+            "total_funds_allocated": round(tot_funds, 2),
+            "total_spent": round(tot_spent, 2),
+            "total_stock_value": round(tot_stock_val, 2),
+            "total_person_days": tot_pd,
+            "sunday_counts_done": len(counts),
+            "findings_raised": len(finds),
+            "findings_resolved": sum(1 for f in finds if f["status"] == "closed"),
+            "visits_completed": sum(1 for v in visits_wk if v["status"] == "completed"),
+            "visits_scheduled": sum(1 for v in visits_wk if v["status"] == "scheduled"),
+        },
+        "pending_conflicts": pending_conflicts,
+        "generated_at": now_utc_iso(),
+    }
 
 
 def get_station_weather(station_id: str, override_mode: str = "normal") -> dict[str, Any]:
@@ -305,7 +417,11 @@ LOC_MULT = {"none": 0.0, "low": 0.4, "balanced": 1.0, "high": 1.6, "most": 2.3}
 def generate_weekly_menu(params: dict[str, Any]) -> dict[str, Any]:
     conn = get_conn()
     station_id = params.get("station_id", "S01")
-    week_start = params.get("week_start", week_monday_iso())
+    raw_wk = params.get("week_start") or week_monday_iso()
+    try:
+        week_start = snap_to_monday(str(raw_wk))
+    except Exception:
+        week_start = week_monday_iso()
     target_calories = max(1800, min(4500, int(params.get("target_calories", 2800))))
     budget_per_day = max(250, min(1200, float(params.get("budget_per_day", 450))))
     loc_imp = params.get("location_importance", "balanced")
@@ -318,7 +434,7 @@ def generate_weekly_menu(params: dict[str, Any]) -> dict[str, Any]:
     st_row = conn.execute("SELECT * FROM stations WHERE id = ?", (station_id,)).fetchone()
     st = dict(st_row)
     weather = get_station_weather(station_id, weather_mode)
-    stock_map = {r["item_id"]: r for r in compute_stock_ledger(station_id)}
+    stock_map = {r["item_id"]: r for r in compute_stock_ledger(station_id, as_of_date=add_days(week_start, 6))}
     loc_mult = LOC_MULT.get(loc_imp, 1.0)
 
     target_meal = {"breakfast": target_calories * 0.25, "lunch": target_calories * 0.40, "dinner": target_calories * 0.35}

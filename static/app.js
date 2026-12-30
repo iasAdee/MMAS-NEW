@@ -39,7 +39,9 @@ const state = {
     reports: "targets",
     station_report: "generate",
   },
+  selectedWeek: "2026-12-21",
   attDate: "2026-12-27",
+  mealDate: "2026-12-27",
   mealSlot: "lunch",
   mealPhoto: "",
   purchasePhoto: "",
@@ -47,6 +49,7 @@ const state = {
   reportProofData: "",
   menuResult: null,
   menuSavedStatus: null,
+  menuDirty: false,
   menuParams: {
     station_id: "S11",
     week_start: "2026-12-21",
@@ -89,6 +92,150 @@ function fmtShortDate(iso) {
   } catch {
     return iso;
   }
+}
+
+function shiftDate(iso, deltaDays) {
+  try {
+    const d = new Date((iso || "2026-12-21") + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + deltaDays);
+    return d.toISOString().slice(0, 10);
+  } catch {
+    return iso || "2026-12-21";
+  }
+}
+
+function snapWeekMonday(iso) {
+  try {
+    const d = new Date((iso || "2026-12-21") + "T00:00:00Z");
+    const dow = d.getUTCDay(); // 0=Sun,1=Mon..6=Sat
+    const diff = dow === 0 ? -6 : 1 - dow;
+    d.setUTCDate(d.getUTCDate() + diff);
+    return d.toISOString().slice(0, 10);
+  } catch {
+    return "2026-12-21";
+  }
+}
+
+function fmtWeekRange(wk) {
+  if (!wk || wk === "all") return "All weeks";
+  const end = shiftDate(wk, 6);
+  try {
+    const d1 = new Date(wk + "T00:00:00Z");
+    const d2 = new Date(end + "T00:00:00Z");
+    const m1 = d1.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" });
+    const m2 = d2.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" });
+    const y2 = d2.getUTCFullYear();
+    if (d1.getUTCFullYear() === d2.getUTCFullYear() && m1 === m2) {
+      return `${d1.getUTCDate()}–${d2.getUTCDate()} ${m1} ${y2}`;
+    }
+    return `${d1.getUTCDate()} ${m1}–${d2.getUTCDate()} ${m2} ${y2}`;
+  } catch {
+    return `${wk} to ${end}`;
+  }
+}
+
+function setSelectedWeek(wk) {
+  const prevSelected = state.selectedWeek;
+  if (wk === "all") {
+    state.selectedWeek = "all";
+    return;
+  }
+  const mon = snapWeekMonday(wk);
+  state.selectedWeek = mon;
+  state.menuParams.week_start = mon;
+  if (mon !== prevSelected) {
+    state.menuResult = null;
+    state.menuSavedStatus = null;
+    state.menuDirty = false;
+  }
+  const curWk = state.meta?.current_week_start || "2026-12-28";
+  const today = state.meta?.today || "2026-12-29";
+  const end = shiftDate(mon, 6);
+  // Keep daily pickers inside the selected week
+  const targetDay = mon === curWk ? today : end;
+  if (state.attDate < mon || state.attDate > end) state.attDate = targetDay;
+  if (state.mealDate < mon || state.mealDate > end) state.mealDate = targetDay;
+}
+
+function renderWeekFilterBar(activeWk = state.selectedWeek, opts = {}) {
+  const prevWk = state.meta?.previous_week_start || "2026-12-21";
+  const curWk = state.meta?.current_week_start || "2026-12-28";
+  const nextWk = state.meta?.next_week_start || shiftDate(curWk, 7);
+  const isAll = activeWk === "all";
+  const safeWk = isAll ? prevWk : snapWeekMonday(activeWk || prevWk);
+  const avail = state.meta?.available_weeks || [
+    { week_start: nextWk, week_end: shiftDate(nextWk, 6), tag: "Next week", status: "upcoming", has_data: false },
+    { week_start: curWk, week_end: shiftDate(curWk, 6), tag: "Current week", status: "in_progress", has_data: false },
+    { week_start: prevWk, week_end: shiftDate(prevWk, 6), tag: "Previous week", status: "complete", has_data: true },
+  ];
+  const hasSelectedInAvail = isAll || avail.some((w) => w.week_start === safeWk);
+  const listForSelect = hasSelectedInAvail
+    ? avail
+    : [{ week_start: safeWk, week_end: shiftDate(safeWk, 6), tag: safeWk > curWk ? "Future week" : "Selected week", status: safeWk > curWk ? "upcoming" : "empty", has_data: false }, ...avail];
+  const optsHtml = listForSelect.map((w) => {
+    const badge = w.status === "complete"
+      ? "Complete"
+      : w.status === "in_progress"
+        ? "In progress"
+        : w.status === "upcoming"
+          ? (w.has_menu ? "Menu saved" : "Upcoming")
+          : (w.has_data ? "Recorded" : (w.has_menu ? "Menu saved" : "No entries"));
+    return `<option value="${esc(w.week_start)}" ${(!isAll && safeWk === w.week_start) ? "selected" : ""}>${esc(w.tag)}: ${esc(fmtWeekRange(w.week_start))} · ${badge}</option>`;
+  }).join("");
+  const statusLabel = isAll
+    ? "Showing all weeks"
+    : safeWk === prevWk
+      ? "Complete week (Mon–Sun)"
+      : safeWk === curWk
+        ? "In progress (live week)"
+        : safeWk === nextWk || safeWk > curWk
+          ? "Upcoming week"
+          : "Past week";
+  const statusCls = isAll ? "slate" : (safeWk === prevWk ? "green" : (safeWk === curWk ? "amber" : (safeWk > curWk ? "teal" : "slate")));
+  return `
+    <div class="week-bar" data-week-bar="1">
+      <div class="week-bar-left">
+        <button type="button" class="week-btn ${!isAll && safeWk === prevWk ? "active" : ""}" data-wk-pick="${esc(prevWk)}">Previous week</button>
+        <button type="button" class="week-btn ${!isAll && safeWk === curWk ? "active" : ""}" data-wk-pick="${esc(curWk)}">Current week</button>
+        ${opts.showNext ? `<button type="button" class="week-btn ${!isAll && safeWk === nextWk ? "active" : ""}" data-wk-pick="${esc(nextWk)}">Next week</button>` : ""}
+        ${opts.allowAll ? `<button type="button" class="week-btn ${isAll ? "active" : ""}" data-wk-pick="all">All weeks</button>` : ""}
+        <div class="week-step-group" role="group" aria-label="Step week">
+          <button type="button" class="week-step-btn" data-wk-step="-7" title="One week earlier">‹</button>
+          <span class="week-range-label tabular">${esc(fmtWeekRange(isAll ? "all" : safeWk))}</span>
+          <button type="button" class="week-step-btn" data-wk-step="7" title="One week later">›</button>
+        </div>
+      </div>
+      <div class="week-bar-right">
+        <span class="st-text st-${statusCls}">${esc(statusLabel)}</span>
+        <select class="week-select" data-wk-select="1" aria-label="Select week">${optsHtml}</select>
+        <input type="date" class="week-date" data-wk-date="1" value="${esc(safeWk)}" aria-label="Pick any date to jump to its week">
+      </div>
+    </div>
+  `;
+}
+
+function bindWeekFilterBar(root, onChange, opts = {}) {
+  const bar = root?.querySelector('[data-week-bar="1"]');
+  if (!bar) return;
+  const apply = (wk) => {
+    setSelectedWeek(wk);
+    if (typeof onChange === "function") onChange(state.selectedWeek);
+  };
+  bar.querySelectorAll("[data-wk-pick]").forEach((btn) => {
+    btn.onclick = () => apply(btn.getAttribute("data-wk-pick"));
+  });
+  bar.querySelectorAll("[data-wk-step]").forEach((btn) => {
+    btn.onclick = () => {
+      const base = state.selectedWeek === "all" ? (state.meta?.previous_week_start || "2026-12-21") : state.selectedWeek;
+      const delta = Number(btn.getAttribute("data-wk-step") || 0);
+      apply(shiftDate(base, delta));
+    };
+  });
+  const sel = bar.querySelector('[data-wk-select="1"]');
+  if (sel) sel.onchange = (e) => apply(e.target.value);
+  const dtInput = bar.querySelector('[data-wk-date="1"]');
+  if (dtInput) dtInput.onchange = (e) => { if (e.target.value) apply(snapWeekMonday(e.target.value)); };
+  if (opts.onAfterBind) opts.onAfterBind(bar);
 }
 
 function toast(msg, kind = "ok") {
@@ -260,7 +407,32 @@ function switchUser() {
   state.kioskMode = false;
   state.view = "signin";
   state.drawerOpen = false;
+  state.menuResult = null;
+  state.menuSavedStatus = null;
+  state.menuDirty = false;
+  state.mealPhoto = "";
+  state.purchasePhoto = "";
+  state.reportProofName = "";
+  state.reportProofData = "";
+  state.feedbackThankYou = false;
+  state.ratedMeals = { breakfast: false, lunch: false, dinner: false };
+  state.subTabs = {
+    attendance: "daily",
+    committee: "corrections",
+    purchases: "new",
+    ration: "stock",
+    reports: "targets",
+    station_report: "generate",
+  };
   renderApp();
+}
+
+async function refreshMeta() {
+  try {
+    state.meta = await api("/api/meta");
+  } catch {
+    // Keep existing meta if refresh temporarily fails
+  }
 }
 
 function renderShell(contentHtml) {
@@ -306,8 +478,8 @@ function renderShell(contentHtml) {
           </div>
           <div class="topbar-right">
             <span class="topbar-role">${esc(state.user?.role_label)}</span>
-            ${stationObj ? `<span>${esc(stationObj.name)}</span>` : `<span>All ${state.meta?.stations?.length || 31} stations</span>`}
-            <span>${esc(fmtShortDate(state.meta?.today || "2026-12-27"))}</span>
+            ${stationObj ? `<span>${esc(stationObj.name)}</span>` : `<span>All ${state.meta?.stations?.length || 23} DES stations</span>`}
+            <span>${esc(fmtShortDate(state.meta?.today || "2026-12-29"))}</span>
           </div>
         </header>
         <main class="content" id="view-root">${contentHtml}</main>
@@ -357,6 +529,7 @@ function renderApp() {
 async function bootApp() {
   try {
     state.meta = await api("/api/meta");
+    setSelectedWeek(state.meta.previous_week_start || state.meta.week_start || "2026-12-21");
     state.selectedStation = "S11";
     state.feedbackStation = "S11";
     renderApp();

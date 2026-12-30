@@ -27,13 +27,16 @@ from .security import (
     ROLE_LABELS,
     add_days,
     csv_cell,
+    current_week_monday_iso,
     is_safe_date,
     is_same_person,
     is_valid_phone,
     now_utc_iso,
+    previous_week_monday_iso,
     sanitize_str,
     sha256_hex,
     sign_token,
+    snap_to_monday,
     today_iso,
     verify_secret,
     verify_token,
@@ -71,18 +74,20 @@ def _rows_list(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def _get_station_menu_for_date(station_id: str, date_str: str) -> dict[str, str]:
+def _get_station_menu_for_date(station_id: str, date_str: str) -> dict[str, Any]:
     conn = get_conn()
     d = dt.date.fromisoformat(date_str)
     day_abbr = d.strftime("%a")  # Mon..Sun
     monday = (d - dt.timedelta(days=d.weekday())).isoformat()
     row = conn.execute(
-        "SELECT plan_json, status FROM weekly_menus WHERE station_id = ? AND week_start = ? ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END LIMIT 1",
+        "SELECT week_start, plan_json, status, approved_by FROM weekly_menus WHERE station_id = ? AND week_start = ? ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END LIMIT 1",
         (station_id, monday),
     ).fetchone()
+    is_fallback = False
     if not row:
+        is_fallback = True
         row = conn.execute(
-            "SELECT plan_json, status FROM weekly_menus WHERE station_id = ? ORDER BY week_start DESC LIMIT 1",
+            "SELECT week_start, plan_json, status, approved_by FROM weekly_menus WHERE station_id = ? AND status = 'approved' ORDER BY week_start DESC LIMIT 1",
             (station_id,),
         ).fetchone()
     if row:
@@ -90,18 +95,24 @@ def _get_station_menu_for_date(station_id: str, date_str: str) -> dict[str, str]
             plan = json.loads(row["plan_json"])
             day_plan = plan.get(day_abbr) or plan.get("Mon") or {}
             return {
-                "breakfast": (day_plan.get("breakfast") or {}).get("name", "Paratha + masala tea"),
+                "breakfast": (day_plan.get("breakfast") or {}).get("name", "Paratha + milk tea"),
                 "lunch": (day_plan.get("lunch") or {}).get("name", "Daal chana + roti (2) + salad"),
                 "dinner": (day_plan.get("dinner") or {}).get("name", "Egg curry + roti (2)"),
                 "status": row["status"],
+                "menu_week": row["week_start"],
+                "approved_by": row["approved_by"],
+                "is_fallback": is_fallback,
             }
         except Exception:
             pass
     return {
-        "breakfast": "Paratha + masala tea",
+        "breakfast": "Paratha + milk tea",
         "lunch": "Daal chana + roti (2) + salad",
         "dinner": "Egg curry + roti (2)",
         "status": "default",
+        "menu_week": None,
+        "approved_by": None,
+        "is_fallback": True,
     }
 
 
@@ -135,9 +146,11 @@ def _get_present_headcount(station_id: str, date_str: str) -> int:
 
 
 def _get_book_cash_and_stock(station_id: str, week_start: str) -> tuple[float, float, list[dict[str, Any]]]:
-    budget = compute_station_budget(station_id)
+    wk = snap_to_monday(week_start)
+    wk_end = add_days(wk, 6)
+    budget = compute_station_budget(station_id, week_start=wk)
     book_cash = max(0.0, round(float(budget["remaining_budget"])))
-    ledger = compute_stock_ledger(station_id)
+    ledger = compute_stock_ledger(station_id, as_of_date=wk_end)
     bulk = [x for x in ledger if x["is_bulk_ration"]]
     book_stock_value = round(sum(x["remaining_qty"] * x["standard_price"] for x in bulk))
     items = [
@@ -344,6 +357,8 @@ class MMASHandler(BaseHTTPRequestHandler):
                 return self._api_menus_generate()
             if method == "POST" and path == "/api/menus/save":
                 return self._api_menus_save()
+            if method == "POST" and path == "/api/menus/save-all":
+                return self._api_menus_save_all()
 
             if method == "GET" and path == "/api/meals":
                 return self._api_meals_get(qs)
@@ -356,13 +371,13 @@ class MMASHandler(BaseHTTPRequestHandler):
                 return self._api_sunday_count_post()
 
             if method == "GET" and path == "/api/hq/overview":
-                return self._api_hq_overview()
+                return self._api_hq_overview(qs)
             m = re.match(r"^/api/hq/station/(S\d{2})$", path)
             if method == "GET" and m:
-                return self._api_hq_station(m.group(1))
+                return self._api_hq_station(m.group(1), qs)
 
             if method == "GET" and path == "/api/audit":
-                return self._api_audit_get()
+                return self._api_audit_get(qs)
             if method == "POST" and path == "/api/audit/visits":
                 return self._api_audit_visit_post()
             m = re.match(r"^/api/audit/visits/(\d+)$", path)
@@ -375,9 +390,9 @@ class MMASHandler(BaseHTTPRequestHandler):
                 return self._api_audit_finding_patch(int(m.group(1)))
 
             if method == "GET" and path == "/api/reports":
-                return self._api_reports_get()
+                return self._api_reports_get(qs)
             if method == "GET" and path == "/api/reports/export-csv":
-                return self._api_reports_csv()
+                return self._api_reports_csv(qs)
             if method == "GET" and path == "/api/reports/station-preview":
                 return self._api_station_report_preview(qs)
             if method == "GET" and path == "/api/reports/station":
@@ -400,7 +415,7 @@ class MMASHandler(BaseHTTPRequestHandler):
                 return self._api_sync_resolve(int(m.group(1)))
 
             if method == "GET" and path == "/api/audit-trail":
-                return self._api_audit_trail_get()
+                return self._api_audit_trail_get(qs)
 
             self._send_error(404, "API route not found.")
         except Exception:
@@ -437,6 +452,42 @@ class MMASHandler(BaseHTTPRequestHandler):
             {"id": rid, "label": label, "allowed_views": ROLE_ALLOWED_VIEWS[rid]}
             for rid, label in ROLE_LABELS.items()
         ]
+        cur_wk = current_week_monday_iso()
+        prev_wk = previous_week_monday_iso()
+        next_wk = add_days(cur_wk, 7)
+        wk_set = {next_wk, cur_wk, prev_wk, week_monday_iso()}
+        for sql in (
+            "SELECT DISTINCT week_start FROM fund_releases",
+            "SELECT DISTINCT week_start FROM station_reports",
+            "SELECT DISTINCT week_start FROM sunday_counts",
+            "SELECT DISTINCT week_start FROM weekly_menus",
+            "SELECT DISTINCT date FROM attendance_locks",
+            "SELECT DISTINCT date FROM purchases",
+            "SELECT DISTINCT week_start FROM audit_visits WHERE week_start IS NOT NULL",
+        ):
+            for r in conn.execute(sql).fetchall():
+                if r[0] and is_safe_date(str(r[0])):
+                    wk_set.add(snap_to_monday(str(r[0])))
+
+        available_weeks = []
+        for wk in sorted(wk_set, reverse=True):
+            wk_end = add_days(wk, 6)
+            has_data = bool(
+                conn.execute("SELECT 1 FROM attendance_locks WHERE date >= ? AND date <= ? LIMIT 1", (wk, wk_end)).fetchone()
+                or conn.execute("SELECT 1 FROM purchases WHERE date >= ? AND date <= ? LIMIT 1", (wk, wk_end)).fetchone()
+                or conn.execute("SELECT 1 FROM fund_releases WHERE week_start = ? LIMIT 1", (wk,)).fetchone()
+            )
+            has_menu = bool(conn.execute("SELECT 1 FROM weekly_menus WHERE week_start = ? LIMIT 1", (wk,)).fetchone())
+            tag = "Next week" if wk == next_wk else ("Current week" if wk == cur_wk else ("Previous week" if wk == prev_wk else ("Upcoming week" if wk > cur_wk else "Past week")))
+            available_weeks.append({
+                "week_start": wk,
+                "week_end": wk_end,
+                "tag": tag,
+                "status": "complete" if (wk == prev_wk and has_data) else ("in_progress" if wk == cur_wk else ("upcoming" if wk > cur_wk else ("recorded" if has_data else "empty"))),
+                "has_data": has_data,
+                "has_menu": has_menu,
+            })
+
         self._send_json(200, {
             "stations": stations,
             "food_items": food_items,
@@ -444,6 +495,13 @@ class MMASHandler(BaseHTTPRequestHandler):
             "daily_rate": DAILY_MESS_RATE,
             "today": today_iso(),
             "week_start": week_monday_iso(),
+            "current_week_start": cur_wk,
+            "current_week_end": add_days(cur_wk, 6),
+            "previous_week_start": prev_wk,
+            "previous_week_end": add_days(prev_wk, 6),
+            "next_week_start": next_wk,
+            "next_week_end": add_days(next_wk, 6),
+            "available_weeks": available_weeks,
             "demo_users": demo_users,
             "committee_by_station": committee_by_station,
         })
@@ -611,31 +669,36 @@ class MMASHandler(BaseHTTPRequestHandler):
         role = user["role"]
         sid = self._resolve_station(user, None)
         today = today_iso()
-        wk = week_monday_iso()
+        cur_wk = current_week_monday_iso()
+        prev_wk = previous_week_monday_iso()
+        wk = prev_wk
+        wk_end = add_days(wk, 6)
         items: list[dict[str, Any]] = []
 
         if role == "station_in_charge":
             att_locked = bool(conn.execute("SELECT 1 FROM attendance_locks WHERE station_id = ? AND date = ?", (sid, today)).fetchone())
-            purs_today = conn.execute("SELECT COUNT(*) FROM purchases WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
-            dels_wk = conn.execute("SELECT COUNT(*) FROM ration_deliveries WHERE station_id = ? AND date >= ?", (sid, wk)).fetchone()[0]
+            purs_wk = conn.execute("SELECT COUNT(*) FROM purchases WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk, wk_end)).fetchone()[0]
+            dels_wk = conn.execute("SELECT COUNT(*) FROM ration_deliveries WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk, wk_end)).fetchone()[0]
             meals_today = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
-            budget = compute_station_budget(sid)
-            low_stock = [x for x in compute_stock_ledger(sid) if x["status"] == "low"]
-            rep_cnt = conn.execute("SELECT COUNT(*) FROM station_reports WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone()[0]
+            meals_wk = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk, wk_end)).fetchone()[0]
+            budget = compute_station_budget(sid, week_start=wk)
+            low_stock = [x for x in compute_stock_ledger(sid, as_of_date=wk_end) if x["status"] == "low"]
+            rep_row = conn.execute("SELECT status FROM station_reports WHERE station_id = ? AND week_start = ? ORDER BY id DESC LIMIT 1", (sid, wk)).fetchone()
             items = [
-                {"title": "Record attendance", "detail": f"Locked for {today}" if att_locked else "Not saved yet — takes a minute", "status": "done" if att_locked else "warn", "view": "attendance"},
-                {"title": "Enter purchases", "detail": f"{purs_today} today · Remaining budget Rs {round(budget['remaining_budget']):,}", "status": "done" if purs_today else "warn", "view": "purchases"},
-                {"title": "Receive ration delivery", "detail": f"{dels_wk} delivery logged this week" if dels_wk else "No delivery recorded this week", "status": "done" if dels_wk else "warn", "view": "ration"},
-                {"title": "Log today's meals", "detail": f"{meals_today} of 3 meals logged today (deducts stock & value automatically)", "status": "done" if meals_today >= 3 else "warn", "view": "meals"},
-                {"title": "Send weekly report to HQ", "detail": f"{rep_cnt} report(s) submitted for week {wk}" if rep_cnt else "Generate expenses, stock, meals & feedback report with proofs", "status": "done" if rep_cnt else "info", "view": "station_report"},
+                {"title": "Record today's attendance", "detail": f"Locked for {today}" if att_locked else f"Current week ({cur_wk}): not saved yet for {today}", "status": "done" if att_locked else "warn", "view": "attendance"},
+                {"title": "Previous week purchases", "detail": f"{purs_wk} purchase(s) in {wk} · Closing balance Rs {round(budget['remaining_budget']):,}", "status": "done" if purs_wk else "warn", "view": "purchases"},
+                {"title": "Weigh ration deliveries", "detail": f"{dels_wk} delivery(ies) logged in week {wk}" if dels_wk else "No delivery recorded yet", "status": "done" if dels_wk else "warn", "view": "ration"},
+                {"title": "Log meals", "detail": f"{meals_today}/3 today · {meals_wk}/21 in completed week {wk}", "status": "done" if meals_today >= 3 else "warn", "view": "meals"},
+                {"title": "Weekly report to HQ", "detail": f"Week {wk}: {rep_row['status'].replace('_', ' ')}" if rep_row else "Generate expenses, stock, meals & feedback report with proofs", "status": "done" if (rep_row and rep_row["status"] == "approved") else ("warn" if rep_row else "info"), "view": "station_report"},
             ]
             if low_stock:
                 names = ", ".join(x["name"] for x in low_stock[:3])
                 items.append({"title": f"Low stock alert ({len(low_stock)})", "detail": f"Under 2 days cover: {names}", "status": "bad", "view": "ration"})
         elif role == "cook":
             meals_today = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date = ?", (sid, today)).fetchone()[0]
+            meals_wk = conn.execute("SELECT COUNT(*) FROM meal_logs WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk, wk_end)).fetchone()[0]
             items = [
-                {"title": "Log today's meals", "detail": f"{meals_today} of 3 meals logged today", "status": "done" if meals_today >= 3 else "warn", "view": "meals"},
+                {"title": "Log today's meals", "detail": f"{meals_today} of 3 logged today ({today}) · {meals_wk}/21 in week {wk}", "status": "done" if meals_today >= 3 else "warn", "view": "meals"},
                 {"title": "Review HQ-approved menu", "detail": "View-only — follow planned dishes or note deviation", "status": "info", "view": "menu"},
                 {"title": "Open meal rating tablet", "detail": "Anonymous feedback mode for mess members", "status": "info", "view": "feedback"},
             ]
@@ -648,29 +711,32 @@ class MMASHandler(BaseHTTPRequestHandler):
                 {"title": "Weigh ration deliveries", "detail": "Two different checkers must watch weighing", "status": "info", "view": "ration"},
             ]
         elif role == "accounts":
-            approved = conn.execute("SELECT COUNT(*) FROM fund_releases WHERE week_start = ?", (wk,)).fetchone()[0]
+            approved_prev = conn.execute("SELECT COUNT(*) FROM fund_releases WHERE week_start = ?", (wk,)).fetchone()[0]
+            approved_cur = conn.execute("SELECT COUNT(*) FROM fund_releases WHERE week_start = ?", (cur_wk,)).fetchone()[0]
             total_st = conn.execute("SELECT COUNT(*) FROM stations").fetchone()[0]
-            waiting = max(0, total_st - approved)
             items = [
-                {"title": "Approve weekly funds", "detail": f"{approved} / {total_st} stations approved for week {wk} ({waiting} waiting)", "status": "done" if waiting == 0 else "warn", "view": "funds"},
-                {"title": "Review Section 10 targets", "detail": "Weekly compliance & spending table", "status": "info", "view": "reports"},
+                {"title": f"Previous week funds ({wk})", "detail": f"{approved_prev} / {total_st} stations approved and disbursed", "status": "done" if approved_prev >= total_st else "warn", "view": "funds"},
+                {"title": f"Current week funds ({cur_wk})", "detail": f"{approved_cur} / {total_st} stations approved ({max(0, total_st - approved_cur)} waiting)", "status": "done" if approved_cur >= total_st else "warn", "view": "funds"},
+                {"title": "Weekly reports & targets", "detail": "Switch between Previous week & Current week", "status": "info", "view": "reports"},
             ]
         elif role in ("hq", "auditor"):
-            scores = compute_all_warning_scores()
+            scores = compute_all_warning_scores(week_start=wk)
             high_cnt = sum(1 for s in scores if s["level"] == "High")
-            open_find = conn.execute("SELECT COUNT(*) FROM audit_findings WHERE status IN ('open','overdue')").fetchone()[0]
+            open_find = conn.execute("SELECT COUNT(*) FROM audit_findings WHERE week_start = ? AND status IN ('open','overdue')", (wk,)).fetchone()[0]
+            closed_find = conn.execute("SELECT COUNT(*) FROM audit_findings WHERE week_start = ? AND status = 'closed'", (wk,)).fetchone()[0]
+            sched_visits = conn.execute("SELECT COUNT(*) FROM audit_visits WHERE week_start = ? AND status = 'scheduled'", (cur_wk,)).fetchone()[0]
             pending_shops = conn.execute("SELECT COUNT(*) FROM suppliers WHERE status = 'pending'").fetchone()[0]
-            flagged_sync = conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged'").fetchone()[0]
-            sub_reps = conn.execute("SELECT COUNT(*) FROM station_reports WHERE status = 'submitted'").fetchone()[0]
+            flagged_sync = conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged' AND substr(received_at,1,10) >= ? AND substr(received_at,1,10) <= ?", (wk, wk_end)).fetchone()[0]
+            sub_reps = conn.execute("SELECT COUNT(*) FROM station_reports WHERE week_start = ? AND status = 'submitted'", (wk,)).fetchone()[0]
             items = [
-                {"title": "Submitted station reports", "detail": f"{sub_reps} report(s) waiting for HQ approval & audit review", "status": "warn" if sub_reps else "done", "view": "station_report"},
-                {"title": "Review warning scores", "detail": f"{high_cnt} station(s) in High priority band (prompts to check, never proof)", "status": "bad" if high_cnt else "done", "view": "hq_overview"},
-                {"title": "Audit findings follow-up", "detail": f"{open_find} open or overdue finding(s)", "status": "warn" if open_find else "done", "view": "audit"},
+                {"title": "Submitted station reports", "detail": f"{sub_reps} report(s) waiting for HQ approval & audit review (week {wk})", "status": "warn" if sub_reps else "done", "view": "station_report"},
+                {"title": "Review warning scores", "detail": f"{high_cnt} station(s) in High priority band in week {wk}", "status": "bad" if high_cnt else "done", "view": "hq_overview"},
+                {"title": "Audit findings & resolutions", "detail": f"{open_find} open/overdue · {closed_find} resolved in week {wk} · {sched_visits} follow-up visit(s) scheduled this week", "status": "warn" if open_find else "done", "view": "audit"},
                 {"title": "Pending supplier approvals", "detail": f"{pending_shops} shop(s) waiting for HQ approval", "status": "warn" if pending_shops else "done", "view": "purchases"},
                 {"title": "Flagged offline syncs", "detail": f"{flagged_sync} entry/entries waiting for review", "status": "warn" if flagged_sync else "done", "view": "sync"},
             ]
 
-        self._send_json(200, {"today": today, "week_start": wk, "station_id": sid, "role": role, "items": items})
+        self._send_json(200, {"today": today, "week_start": wk, "current_week_start": cur_wk, "station_id": sid, "role": role, "items": items})
 
     # ======================== ATTENDANCE & CORRECTIONS ========================
     def _api_attendance_get(self, qs: dict[str, str]) -> None:
@@ -770,12 +836,24 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         conn = get_conn()
+        wk_param = qs.get("week_start")
+        use_wk = bool(wk_param and wk_param != "all" and is_safe_date(wk_param))
+        wk = snap_to_monday(wk_param) if use_wk else None
+        wk_end = add_days(wk, 6) if wk else None
         if user["role"] in ("hq", "auditor") and not qs.get("station_id"):
-            rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC").fetchall())
+            if wk:
+                rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE date >= ? AND date <= ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", (wk, wk_end)).fetchall())
+            else:
+                rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC").fetchall())
+            pending_total = conn.execute("SELECT COUNT(*) FROM attendance_corrections WHERE status = 'pending'").fetchone()[0]
         else:
             sid = self._resolve_station(user, qs.get("station_id"))
-            rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE station_id = ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", (sid,)).fetchall())
-        return self._send_json(200, {"corrections": rows})
+            if wk:
+                rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE station_id = ? AND date >= ? AND date <= ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", (sid, wk, wk_end)).fetchall())
+            else:
+                rows = _rows_list(conn.execute("SELECT * FROM attendance_corrections WHERE station_id = ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, id DESC", (sid,)).fetchall())
+            pending_total = conn.execute("SELECT COUNT(*) FROM attendance_corrections WHERE station_id = ? AND status = 'pending'", (sid,)).fetchone()[0]
+        return self._send_json(200, {"corrections": rows, "pending_total": int(pending_total), "week_start": "all" if not use_wk else wk})
 
     def _api_corrections_post(self) -> None:
         user = self._require_auth(("station_in_charge",))
@@ -945,7 +1023,7 @@ class MMASHandler(BaseHTTPRequestHandler):
         user = self._require_auth(("accounts", "hq", "auditor"))
         if not user:
             return
-        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
         rows = self._compute_week_funds_rows(wk)
         approved = [r for r in rows if r["status"] == "approved"]
         waiting = [r for r in rows if r["status"] == "waiting"]
@@ -970,7 +1048,11 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         sid = sanitize_str(body.get("station_id"), 10)
-        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
+            return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
+        wk_end = add_days(wk, 6)
         override_reason = sanitize_str(body.get("override_reason"), 240)
         if not body.get("confirmed"):
             return self._send_error(400, "Tick the confirmation box before approving.")
@@ -989,13 +1071,15 @@ class MMASHandler(BaseHTTPRequestHandler):
             return self._send_error(400, "Released amount cannot be negative.")
         if abs(released - target["suggested_amount"]) > 0.01 and not override_reason:
             return self._send_error(400, "Write a reason when changing the suggested amount.")
+        wk_spent = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ? AND date BETWEEN ? AND ?", (sid, wk, wk_end)).fetchone()[0] or 0)
+        carried_out = round(float(target["balance_carried_in"]) + released - wk_spent, 2)
         conn.execute(
             "INSERT INTO fund_releases (station_id,week_start,person_days,excluded_days,daily_rate,suggested_amount,released_amount,override_reason,approved_by,approved_at,balance_carried_in,balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (sid, wk, target["person_days"], target["excluded_days"], DAILY_MESS_RATE, target["suggested_amount"], released, override_reason or None, user["name"], now_utc_iso(), target["balance_carried_in"], target["balance_carried_in"] + (released - target["suggested_amount"]) * 0.1),
+            (sid, wk, target["person_days"], target["excluded_days"], DAILY_MESS_RATE, target["suggested_amount"], released, override_reason or None, user["name"], now_utc_iso(), target["balance_carried_in"], carried_out),
         )
         conn.commit()
         log_audit_trail(user["name"], user["role"], sid, "approve_funds", "fund_releases", f"Approved Rs {int(released):,} for {wk} (suggested Rs {int(target['suggested_amount']):,})", "ACCOUNTS")
-        return self._send_json(201, {"ok": True, "message": f"Approved Rs {int(released):,} for {target['station_name']}."})
+        return self._send_json(201, {"ok": True, "message": f"Approved Rs {int(released):,} for {target['station_name']} (week {wk})."})
 
     def _api_funds_approve_all(self) -> None:
         user = self._require_auth(("accounts",))
@@ -1006,7 +1090,11 @@ class MMASHandler(BaseHTTPRequestHandler):
             return
         if not body.get("confirmed"):
             return self._send_error(400, "Tick the confirmation box before approving all waiting stations.")
-        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
+            return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
+        wk_end = add_days(wk, 6)
         rows = self._compute_week_funds_rows(wk)
         waiting = [r for r in rows if r["status"] == "waiting"]
         if not waiting:
@@ -1014,13 +1102,15 @@ class MMASHandler(BaseHTTPRequestHandler):
         conn = get_conn()
         now = now_utc_iso()
         for t in waiting:
+            wk_spent = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ? AND date BETWEEN ? AND ?", (t["station_id"], wk, wk_end)).fetchone()[0] or 0)
+            carried_out = round(float(t["balance_carried_in"]) + float(t["suggested_amount"]) - wk_spent, 2)
             conn.execute(
                 "INSERT INTO fund_releases (station_id,week_start,person_days,excluded_days,daily_rate,suggested_amount,released_amount,override_reason,approved_by,approved_at,balance_carried_in,balance_carried_out) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (t["station_id"], wk, t["person_days"], t["excluded_days"], DAILY_MESS_RATE, t["suggested_amount"], t["suggested_amount"], None, user["name"], now, t["balance_carried_in"], t["balance_carried_in"]),
+                (t["station_id"], wk, t["person_days"], t["excluded_days"], DAILY_MESS_RATE, t["suggested_amount"], t["suggested_amount"], None, user["name"], now, t["balance_carried_in"], carried_out),
             )
         conn.commit()
         log_audit_trail(user["name"], user["role"], None, "approve_funds_batch", "fund_releases", f"Batch approved {len(waiting)} waiting station(s) for week {wk}", "ACCOUNTS")
-        return self._send_json(201, {"ok": True, "count": len(waiting), "message": f"Approved {len(waiting)} waiting station(s) at suggested amounts."})
+        return self._send_json(201, {"ok": True, "count": len(waiting), "message": f"Approved {len(waiting)} waiting station(s) at suggested amounts for week {wk}."})
 
     # ======================== SUPPLIERS (SHOPS) ========================
     def _api_suppliers_get(self, qs: dict[str, str]) -> None:
@@ -1034,18 +1124,32 @@ class MMASHandler(BaseHTTPRequestHandler):
             sid = self._resolve_station(user, qs.get("station_id"))
             sups = _rows_list(conn.execute("SELECT sp.*, s.name as station_name FROM suppliers sp JOIN stations s ON s.id = sp.station_id WHERE sp.station_id = ? ORDER BY sp.id ASC", (sid,)).fetchall())
 
+        wk_param = qs.get("week_start")
+        use_wk = bool(wk_param and wk_param != "all" and is_safe_date(wk_param))
+        wk = snap_to_monday(wk_param) if use_wk else None
+        wk_end = add_days(wk, 6) if wk else None
         for sp in sups:
-            st_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ?", (sp["station_id"],)).fetchone()[0])
-            purs = _rows_list(conn.execute(
-                "SELECT p.date, p.unit_price, p.usual_price, p.qty, p.total_amount, f.name as item_name, f.unit FROM purchases p JOIN food_items f ON f.id = p.item_id WHERE p.supplier_id = ? ORDER BY p.date DESC, p.id DESC LIMIT 12",
-                (sp["id"],),
-            ).fetchall())
-            my_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
+            if wk:
+                st_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ? AND date >= ? AND date <= ?", (sp["station_id"], wk, wk_end)).fetchone()[0])
+                purs = _rows_list(conn.execute(
+                    "SELECT p.date, p.unit_price, p.usual_price, p.qty, p.total_amount, f.name as item_name, f.unit FROM purchases p JOIN food_items f ON f.id = p.item_id WHERE p.supplier_id = ? AND p.date >= ? AND p.date <= ? ORDER BY p.date DESC, p.id DESC LIMIT 12",
+                    (sp["id"], wk, wk_end),
+                ).fetchall())
+                my_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE supplier_id = ? AND date >= ? AND date <= ?", (sp["id"], wk, wk_end)).fetchone()[0])
+                p_cnt = int(conn.execute("SELECT COUNT(*) FROM purchases WHERE supplier_id = ? AND date >= ? AND date <= ?", (sp["id"], wk, wk_end)).fetchone()[0])
+            else:
+                st_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE station_id = ?", (sp["station_id"],)).fetchone()[0])
+                purs = _rows_list(conn.execute(
+                    "SELECT p.date, p.unit_price, p.usual_price, p.qty, p.total_amount, f.name as item_name, f.unit FROM purchases p JOIN food_items f ON f.id = p.item_id WHERE p.supplier_id = ? ORDER BY p.date DESC, p.id DESC LIMIT 12",
+                    (sp["id"],),
+                ).fetchall())
+                my_total = float(conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
+                p_cnt = int(conn.execute("SELECT COUNT(*) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
             sp["total_spent"] = my_total
             sp["share_pct"] = round((my_total / st_total) * 100, 1) if st_total > 0 else 0.0
-            sp["purchase_count"] = int(conn.execute("SELECT COUNT(*) FROM purchases WHERE supplier_id = ?", (sp["id"],)).fetchone()[0])
+            sp["purchase_count"] = p_cnt
             sp["price_history"] = purs
-        return self._send_json(200, {"suppliers": sups})
+        return self._send_json(200, {"suppliers": sups, "week_start": "all" if not use_wk else wk})
 
     def _api_suppliers_post(self) -> None:
         user = self._require_auth(("station_in_charge",))
@@ -1096,20 +1200,36 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
+        wk_param = qs.get("week_start")
+        wk = snap_to_monday(wk_param) if (wk_param and wk_param != "all" and is_safe_date(wk_param)) else week_monday_iso()
+        wk_end = add_days(wk, 6)
         conn = get_conn()
         st = conn.execute("SELECT price_index FROM stations WHERE id = ?", (sid,)).fetchone()
         pi = float(st["price_index"]) if st else 1.0
-        rows = _rows_list(conn.execute(
-            """
-            SELECT p.*, f.name as item_name, f.unit, sp.name as supplier_name, sp.code as supplier_code
-            FROM purchases p
-            JOIN food_items f ON f.id = p.item_id
-            JOIN suppliers sp ON sp.id = p.supplier_id
-            WHERE p.station_id = ?
-            ORDER BY p.date DESC, p.id DESC LIMIT 60
-            """,
-            (sid,),
-        ).fetchall())
+        if wk_param == "all":
+            rows = _rows_list(conn.execute(
+                """
+                SELECT p.*, f.name as item_name, f.unit, sp.name as supplier_name, sp.code as supplier_code
+                FROM purchases p
+                JOIN food_items f ON f.id = p.item_id
+                JOIN suppliers sp ON sp.id = p.supplier_id
+                WHERE p.station_id = ?
+                ORDER BY p.date DESC, p.id DESC LIMIT 60
+                """,
+                (sid,),
+            ).fetchall())
+        else:
+            rows = _rows_list(conn.execute(
+                """
+                SELECT p.*, f.name as item_name, f.unit, sp.name as supplier_name, sp.code as supplier_code
+                FROM purchases p
+                JOIN food_items f ON f.id = p.item_id
+                JOIN suppliers sp ON sp.id = p.supplier_id
+                WHERE p.station_id = ? AND p.date >= ? AND p.date <= ?
+                ORDER BY p.date DESC, p.id DESC LIMIT 60
+                """,
+                (sid, wk, wk_end),
+            ).fetchall())
         for r in rows:
             # Exclude raw base64 data from list responses if oversized
             r["has_photo"] = bool(r.get("photo_data"))
@@ -1120,7 +1240,14 @@ class MMASHandler(BaseHTTPRequestHandler):
         for f in conn.execute("SELECT id, standard_price FROM food_items").fetchall():
             avg_row = conn.execute("SELECT AVG(unit_price) as a FROM purchases WHERE station_id = ? AND item_id = ?", (sid, f["id"])).fetchone()
             usual_prices[f["id"]] = round(float(avg_row["a"])) if (avg_row and avg_row["a"]) else round(float(f["standard_price"]) * pi)
-        return self._send_json(200, {"station_id": sid, "purchases": rows, "usual_prices": usual_prices, "budget": compute_station_budget(sid)})
+        return self._send_json(200, {
+            "station_id": sid,
+            "week_start": "all" if wk_param == "all" else wk,
+            "week_end": None if wk_param == "all" else wk_end,
+            "purchases": rows,
+            "usual_prices": usual_prices,
+            "budget": compute_station_budget(sid, week_start=wk),
+        })
 
     def _api_purchases_post(self) -> None:
         user = self._require_auth(("station_in_charge",))
@@ -1217,7 +1344,7 @@ class MMASHandler(BaseHTTPRequestHandler):
             (sid, date_str, item_id, supplier_id, qty, unit_price, usual_price, total_amount, proof_type, bill_no or None, voucher_no, photo_data or None, photo_hash, weak_proof, no_bill_reason, second_checker, dup_confirmed, is_repeated, user["name"], f"DEV-{sid}-01", now),
         )
         conn.commit()
-        budget_after = compute_station_budget(sid)
+        budget_after = compute_station_budget(sid, week_start=snap_to_monday(date_str))
         label = voucher_no or bill_no or "photo bill"
         log_audit_trail(user["name"], user["role"], sid, "add_purchase", "purchases", f"Saved {qty} {item['unit']} {item['name']} for Rs {int(total_amount):,} ({proof_type}: {label}) — Remaining budget Rs {round(budget_after['remaining_budget']):,}", f"DEV-{sid}-01")
         msg = f"No-bill voucher {voucher_no} saved (weakest proof — flagged for officer review)." if weak_proof else f"Purchase saved ({label}). Budget reduced by Rs {int(total_amount):,} (Remaining: Rs {round(budget_after['remaining_budget']):,})."
@@ -1233,12 +1360,21 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
+        wk_param = qs.get("week_start")
+        wk = snap_to_monday(wk_param) if (wk_param and wk_param != "all" and is_safe_date(wk_param)) else week_monday_iso()
+        wk_end = add_days(wk, 6)
         conn = get_conn()
-        rows = _rows_list(conn.execute(
-            "SELECT d.*, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? ORDER BY d.date DESC, d.id DESC LIMIT 40",
-            (sid,),
-        ).fetchall())
-        return self._send_json(200, {"station_id": sid, "deliveries": rows})
+        if wk_param == "all":
+            rows = _rows_list(conn.execute(
+                "SELECT d.*, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? ORDER BY d.date DESC, d.id DESC LIMIT 40",
+                (sid,),
+            ).fetchall())
+        else:
+            rows = _rows_list(conn.execute(
+                "SELECT d.*, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? AND d.date >= ? AND d.date <= ? ORDER BY d.date DESC, d.id DESC LIMIT 40",
+                (sid, wk, wk_end),
+            ).fetchall())
+        return self._send_json(200, {"station_id": sid, "week_start": "all" if wk_param == "all" else wk, "week_end": None if wk_param == "all" else wk_end, "deliveries": rows})
 
     def _api_ration_post(self) -> None:
         user = self._require_auth(("station_in_charge", "committee"))
@@ -1289,22 +1425,35 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
-        items = compute_stock_ledger(sid)
+        wk_param = qs.get("week_start")
+        wk = snap_to_monday(wk_param) if (wk_param and is_safe_date(wk_param)) else week_monday_iso()
+        wk_end = add_days(wk, 6)
+        items = compute_stock_ledger(sid, as_of_date=wk_end)
         conn = get_conn()
         waste = _rows_list(conn.execute(
-            "SELECT w.*, f.name as item_name, f.unit FROM waste_logs w JOIN food_items f ON f.id = w.item_id WHERE w.station_id = ? ORDER BY w.id DESC LIMIT 20",
-            (sid,),
+            "SELECT w.*, f.name as item_name, f.unit FROM waste_logs w JOIN food_items f ON f.id = w.item_id WHERE w.station_id = ? AND w.date >= ? AND w.date <= ? ORDER BY w.id DESC LIMIT 30",
+            (sid, wk, wk_end),
         ).fetchall())
         usage_logs = _rows_list(conn.execute(
-            "SELECT u.*, f.name as item_name, f.unit FROM stock_usage_logs u JOIN food_items f ON f.id = u.item_id WHERE u.station_id = ? ORDER BY u.id DESC LIMIT 40",
-            (sid,),
+            "SELECT u.*, f.name as item_name, f.unit FROM stock_usage_logs u JOIN food_items f ON f.id = u.item_id WHERE u.station_id = ? AND u.date >= ? AND u.date <= ? ORDER BY u.id DESC LIMIT 60",
+            (sid, wk, wk_end),
         ).fetchall())
         summary = {
             "low_count": sum(1 for x in items if x["status"] == "low"),
             "amber_count": sum(1 for x in items if x["status"] == "amber"),
             "enough_count": sum(1 for x in items if x["status"] == "enough"),
         }
-        return self._send_json(200, {"station_id": sid, "as_of": today_iso(), "items": items, "waste_logs": waste, "usage_logs": usage_logs, "budget": compute_station_budget(sid), "summary": summary})
+        return self._send_json(200, {
+            "station_id": sid,
+            "week_start": wk,
+            "week_end": wk_end,
+            "as_of": wk_end,
+            "items": items,
+            "waste_logs": waste,
+            "usage_logs": usage_logs,
+            "budget": compute_station_budget(sid, week_start=wk),
+            "summary": summary,
+        })
 
     def _api_stock_waste_post(self) -> None:
         user = self._require_auth(("station_in_charge", "cook"))
@@ -1325,12 +1474,14 @@ class MMASHandler(BaseHTTPRequestHandler):
         conn = get_conn()
         if not conn.execute("SELECT 1 FROM food_items WHERE id = ?", (item_id,)).fetchone():
             return self._send_error(400, "Invalid item.")
+        date_raw = sanitize_str(body.get("date") or today_iso(), 12)
+        waste_date = date_raw if is_safe_date(date_raw) else today_iso()
         conn.execute(
             "INSERT INTO waste_logs (station_id,date,item_id,qty,reason,entered_by,created_at) VALUES (?,?,?,?,?,?,?)",
-            (sid, today_iso(), item_id, qty, reason, user["name"], now_utc_iso()),
+            (sid, waste_date, item_id, qty, reason, user["name"], now_utc_iso()),
         )
         conn.commit()
-        log_audit_trail(user["name"], user["role"], sid, "log_waste", "waste_logs", f"Waste {qty} of {item_id}: {reason}", f"DEV-{sid}-01")
+        log_audit_trail(user["name"], user["role"], sid, "log_waste", "waste_logs", f"Waste {qty} of {item_id} ({waste_date}): {reason}", f"DEV-{sid}-01")
         return self._send_json(201, {"ok": True, "message": "Waste logged and stock updated."})
 
     # ======================== MENU PLANNING ========================
@@ -1339,17 +1490,25 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
-        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk_raw = qs.get("week_start")
+        wk = snap_to_monday(wk_raw) if (wk_raw and is_safe_date(wk_raw)) else week_monday_iso()
         conn = get_conn()
         row = conn.execute("SELECT * FROM weekly_menus WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone()
+        saved_weeks = [
+            {"week_start": r["week_start"], "status": r["status"], "approved_by": r["approved_by"]}
+            for r in conn.execute(
+                "SELECT week_start, status, approved_by FROM weekly_menus WHERE station_id = ? ORDER BY week_start DESC LIMIT 16",
+                (sid,),
+            ).fetchall()
+        ]
         if not row:
-            return self._send_json(200, {"menu": None})
+            return self._send_json(200, {"station_id": sid, "week_start": wk, "menu": None, "saved_weeks": saved_weeks})
         menu = dict(row)
         menu["weather_summary"] = json.loads(menu.pop("weather_summary_json"))
         menu["plan"] = json.loads(menu.pop("plan_json"))
         menu["shopping_list"] = json.loads(menu.pop("shopping_list_json"))
         menu["stats"] = json.loads(menu.pop("stats_json"))
-        return self._send_json(200, {"menu": menu})
+        return self._send_json(200, {"station_id": sid, "week_start": wk, "menu": menu, "saved_weeks": saved_weeks})
 
     def _api_menus_weather(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor", "station_in_charge", "cook"))
@@ -1367,7 +1526,9 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         sid = self._resolve_station(user, body.get("station_id"))
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
         body["station_id"] = sid
+        body["week_start"] = snap_to_monday(wk_raw) if is_safe_date(wk_raw) else week_monday_iso()
         result = generate_weekly_menu(body)
         return self._send_json(200, result)
 
@@ -1379,13 +1540,19 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         sid = sanitize_str(body.get("station_id"), 10)
-        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
+            return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
         status = sanitize_str(body.get("status") or "draft", 20)
         if status not in ("draft", "approved"):
             return self._send_error(400, "Status must be draft or approved.")
         if not isinstance(body.get("plan"), dict):
             return self._send_error(400, "Menu plan is required.")
         conn = get_conn()
+        st = conn.execute("SELECT id, name, short_name FROM stations WHERE id = ?", (sid,)).fetchone()
+        if not st:
+            return self._send_error(404, f"Station '{sid}' not found.")
         now = now_utc_iso()
         approved_by = user["name"] if status == "approved" else None
         approved_at = now if status == "approved" else None
@@ -1410,8 +1577,73 @@ class MMASHandler(BaseHTTPRequestHandler):
             ),
         )
         conn.commit()
-        log_audit_trail(user["name"], user["role"], sid, "save_menu", "weekly_menus", f"Saved {status} menu for week {wk}", "HQ-WEB-01")
-        return self._send_json(201, {"ok": True, "status": status, "message": f"Menu {'approved and sent to station' if status == 'approved' else 'saved as draft'}."})
+        log_audit_trail(user["name"], user["role"], sid, "save_menu", "weekly_menus", f"Saved {status} menu for {st['short_name']} ({sid}) week {wk}", "HQ-WEB-01")
+        return self._send_json(201, {
+            "ok": True,
+            "station_id": sid,
+            "week_start": wk,
+            "status": status,
+            "approved_by": approved_by,
+            "approved_at": approved_at,
+            "message": f"Menu {'approved and pushed to ' + st['short_name'] if status == 'approved' else 'saved as draft for ' + st['short_name']} (week {wk} to {add_days(wk, 6)}).",
+        })
+
+    def _api_menus_save_all(self) -> None:
+        user = self._require_auth(("hq",))
+        if not user:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        if not body.get("confirmed"):
+            return self._send_error(400, "Confirm before applying this menu to all stations.")
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
+            return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
+        status = sanitize_str(body.get("status") or "approved", 20)
+        if status not in ("draft", "approved"):
+            return self._send_error(400, "Status must be draft or approved.")
+        if not isinstance(body.get("plan"), dict):
+            return self._send_error(400, "Menu plan is required.")
+        conn = get_conn()
+        stations = conn.execute("SELECT id FROM stations ORDER BY id ASC").fetchall()
+        now = now_utc_iso()
+        approved_by = user["name"] if status == "approved" else None
+        approved_at = now if status == "approved" else None
+        params_common = (
+            status, int(body.get("target_calories", 2800)), float(body.get("budget_per_day", 450)),
+            sanitize_str(body.get("location_importance") or "balanced", 20),
+            sanitize_str(body.get("activity_profile") or "standard", 30),
+            sanitize_str(body.get("weather_mode") or "normal", 24),
+            json.dumps(body.get("weather") or {}), json.dumps(body["plan"]),
+            json.dumps(body.get("shopping_list") or []), json.dumps(body.get("stats") or {}),
+            user["name"], now, approved_by, approved_at,
+        )
+        for st in stations:
+            conn.execute(
+                """
+                INSERT INTO weekly_menus (station_id,week_start,status,target_calories,budget_per_day,location_importance,activity_profile,weather_mode,weather_summary_json,plan_json,shopping_list_json,stats_json,created_by,created_at,approved_by,approved_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(station_id, week_start) DO UPDATE SET
+                  status=excluded.status, target_calories=excluded.target_calories, budget_per_day=excluded.budget_per_day,
+                  location_importance=excluded.location_importance, activity_profile=excluded.activity_profile, weather_mode=excluded.weather_mode,
+                  weather_summary_json=excluded.weather_summary_json, plan_json=excluded.plan_json, shopping_list_json=excluded.shopping_list_json,
+                  stats_json=excluded.stats_json, approved_by=excluded.approved_by, approved_at=excluded.approved_at
+                """,
+                (st["id"], wk, *params_common),
+            )
+        conn.commit()
+        log_audit_trail(user["name"], user["role"], "ALL", "save_menu_all", "weekly_menus", f"Saved {status} menu across all {len(stations)} stations for week {wk}", "HQ-WEB-01")
+        return self._send_json(201, {
+            "ok": True,
+            "count": len(stations),
+            "week_start": wk,
+            "status": status,
+            "approved_by": approved_by,
+            "approved_at": approved_at,
+            "message": f"Menu {'approved and pushed' if status == 'approved' else 'saved as draft'} for all {len(stations)} stations (week {wk} to {add_days(wk, 6)}).",
+        })
 
     # ======================== MEAL SERVICE LOG ========================
     def _api_meals_get(self, qs: dict[str, str]) -> None:
@@ -1471,7 +1703,7 @@ class MMASHandler(BaseHTTPRequestHandler):
             "attendance_locked": att_locked,
             "logs": logs,
             "dishes": dishes,
-            "budget": compute_station_budget(sid),
+            "budget": compute_station_budget(sid, week_start=snap_to_monday(date_str)),
         })
 
     def _api_meals_post(self) -> None:
@@ -1566,7 +1798,7 @@ class MMASHandler(BaseHTTPRequestHandler):
                 deductions.append({"item_id": iid, "item_name": fm["name"], "unit": fm["unit"], "qty_used": q_used, "total_cost": t_cost})
 
         conn.commit()
-        budget_after = compute_station_budget(sid)
+        budget_after = compute_station_budget(sid, week_start=snap_to_monday(date_str))
         hc_var = abs(people_served - people_present) / max(1, people_present) > 0.15
         log_audit_trail(user["name"], user["role"], sid, "log_meal", "meal_logs", f"Logged {meal_type} ({people_served} served, {actual_menu}) — deducted {len(deductions)} stock item(s), Rs {round(total_meal_cost):,} value{' [deviation]' if not served_as_planned else ''}{' [photo reused]' if photo_reused else ''}", f"DEV-{sid}-{'SI' if user['role'] == 'station_in_charge' else 'COOK'}")
         msg = f"{meal_type.title()} saved ({people_served} served). Deducted {len(deductions)} stock item(s) worth Rs {round(total_meal_cost):,}."
@@ -1590,7 +1822,7 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
-        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
         book_cash, book_stock_val, items = _get_book_cash_and_stock(sid, wk)
         conn = get_conn()
         saved = _row_dict(conn.execute("SELECT * FROM sunday_counts WHERE station_id = ? AND week_start = ?", (sid, wk)).fetchone())
@@ -1615,7 +1847,10 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         sid = self._resolve_station(user, body.get("station_id"))
-        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
+            return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
         signer_2 = sanitize_str(body.get("signer_2"), 80)
         if not signer_2:
             return self._send_error(400, "Select the second committee member.")
@@ -1653,17 +1888,16 @@ class MMASHandler(BaseHTTPRequestHandler):
         return self._send_json(201, {"ok": True, "flagged_to_hq": bool(flagged), "message": msg})
 
     # ======================== HQ OVERVIEW & DOSSIER ========================
-    def _api_hq_overview(self) -> None:
+    def _api_hq_overview(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor"))
         if not user:
             return
-        qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-        wk_start = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk_start = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
         wk_end = add_days(wk_start, 6)
 
         conn = get_conn()
         station_rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM stations ORDER BY id ASC").fetchall()}
-        scores = compute_all_warning_scores()
+        scores = compute_all_warning_scores(week_start=wk_start)
 
         # Batch-load weekly operational aggregates for fast response
         p_agg: dict[str, dict[str, Any]] = {}
@@ -1746,13 +1980,40 @@ class MMASHandler(BaseHTTPRequestHandler):
         for r in conn.execute(
             """
             SELECT station_id,
+                   COUNT(*) as raised_cnt,
                    SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_cnt,
-                   SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END) as overdue_cnt
+                   SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END) as overdue_cnt,
+                   SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_cnt
             FROM audit_findings
+            WHERE week_start = ?
             GROUP BY station_id
-            """
+            """,
+            (wk_start,),
         ).fetchall():
-            f_agg[r["station_id"]] = {"open": int(r["open_cnt"] or 0), "overdue": int(r["overdue_cnt"] or 0)}
+            f_agg[r["station_id"]] = {
+                "raised": int(r["raised_cnt"] or 0),
+                "open": int(r["open_cnt"] or 0),
+                "overdue": int(r["overdue_cnt"] or 0),
+                "closed": int(r["closed_cnt"] or 0),
+            }
+
+        v_agg: dict[str, dict[str, int]] = {}
+        for r in conn.execute(
+            """
+            SELECT station_id,
+                   SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as comp_cnt,
+                   SUM(CASE WHEN status = 'scheduled' THEN 1 ELSE 0 END) as sched_cnt
+            FROM audit_visits
+            WHERE COALESCE(week_start, substr(visit_date,1,10)) >= ? AND COALESCE(week_start, substr(visit_date,1,10)) <= ?
+            GROUP BY station_id
+            """,
+            (wk_start, wk_end),
+        ).fetchall():
+            v_agg[r["station_id"]] = {"completed": int(r["comp_cnt"] or 0), "scheduled": int(r["sched_cnt"] or 0)}
+
+        fr_agg: dict[str, float] = {}
+        for r in conn.execute("SELECT station_id, released_amount FROM fund_releases WHERE week_start = ?", (wk_start,)).fetchall():
+            fr_agg[r["station_id"]] = float(r["released_amount"] or 0.0)
 
         sc_agg: dict[str, dict[str, Any]] = {}
         for r in conn.execute(
@@ -1791,20 +2052,28 @@ class MMASHandler(BaseHTTPRequestHandler):
         total_personnel = 0
         reports_submitted = 0
 
+        total_funds_allocated = 0.0
+        total_findings_raised = 0
+        total_findings_resolved = 0
+        total_visits_completed = 0
+        total_visits_scheduled = 0
+
         for s in scores:
             sid = s["station_id"]
             st = station_rows.get(sid, {})
-            b = compute_station_budget(sid)
+            b = compute_station_budget(sid, week_start=wk_start)
             pa = p_agg.get(sid, {})
             da = d_agg.get(sid, {})
             ma = m_agg.get(sid, {})
             aa = att_agg.get(sid, {})
             fba = fb_agg.get(sid, {"count": 0, "avg": None})
-            fa = f_agg.get(sid, {"open": 0, "overdue": 0})
+            fa = f_agg.get(sid, {"raised": 0, "open": 0, "overdue": 0, "closed": 0})
+            va = v_agg.get(sid, {"completed": 0, "scheduled": 0})
             sca = sc_agg.get(sid, {"has_count": False, "flagged": False, "on_time": False})
             repa = rep_agg.get(sid)
 
             weekly_spend = round(float(pa.get("spend") or 0.0), 2)
+            funds_rel = round(float(fr_agg.get(sid, 0.0)), 2)
             total_alloc = float(b.get("total_allocated") or 0.0)
             budget_used_pct = round(min(999.0, (float(b.get("total_purchases") or 0.0) / total_alloc) * 100.0), 1) if total_alloc > 0 else 0.0
             meals_logged = int(ma.get("cnt") or 0)
@@ -1814,10 +2083,15 @@ class MMASHandler(BaseHTTPRequestHandler):
             pers = int(st.get("personnel_count") or 0)
 
             total_weekly_spend += weekly_spend
+            total_funds_allocated += funds_rel
             total_meals_served += meals_served
             total_weak_proofs += weak_cnt
             total_shortages += short_cnt
             total_personnel += pers
+            total_findings_raised += fa["raised"]
+            total_findings_resolved += fa["closed"]
+            total_visits_completed += va["completed"]
+            total_visits_scheduled += va["scheduled"]
             if repa:
                 reports_submitted += 1
 
@@ -1838,6 +2112,7 @@ class MMASHandler(BaseHTTPRequestHandler):
                 "avg_temp_dec": int(st.get("avg_temp_dec") or 18),
                 "humidity_dec": int(st.get("humidity_dec") or 48),
                 "station_type": _station_type(st.get("name", s["station_name"])),
+                "funds_allocated": funds_rel,
                 "total_allocated": round(total_alloc, 2),
                 "total_purchases": round(float(b.get("total_purchases") or 0.0), 2),
                 "remaining_budget": round(float(b.get("remaining_budget") or 0.0), 2),
@@ -1858,8 +2133,12 @@ class MMASHandler(BaseHTTPRequestHandler):
                 "attendance_days_logged": int(aa.get("days_logged") or 0),
                 "feedback_count": fba["count"],
                 "feedback_avg": fba["avg"],
+                "findings_raised": fa["raised"],
                 "open_findings": fa["open"],
                 "overdue_findings": fa["overdue"],
+                "findings_resolved": fa["closed"],
+                "visits_completed": va["completed"],
+                "visits_scheduled": va["scheduled"],
                 "has_sunday_count": sca["has_count"],
                 "sunday_flagged": sca["flagged"],
                 "latest_report_id": repa["id"] if repa else None,
@@ -1868,11 +2147,16 @@ class MMASHandler(BaseHTTPRequestHandler):
 
         ranked = sorted(enriched, key=lambda x: x["score"], reverse=True)
         pending_shops = int(conn.execute("SELECT COUNT(*) FROM suppliers WHERE status = 'pending'").fetchone()[0])
-        flagged_sync = int(conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged'").fetchone()[0])
-        overdue_findings = int(conn.execute("SELECT COUNT(*) FROM audit_findings WHERE status = 'overdue'").fetchone()[0])
+        flagged_sync = int(conn.execute("SELECT COUNT(*) FROM sync_logs WHERE status = 'flagged' AND substr(received_at,1,10) >= ? AND substr(received_at,1,10) <= ?", (wk_start, wk_end)).fetchone()[0])
+        overdue_findings = int(conn.execute("SELECT COUNT(*) FROM audit_findings WHERE week_start = ? AND status = 'overdue'", (wk_start,)).fetchone()[0])
+        week_has_data = any(
+            x["attendance_days_logged"] > 0 or x["purchases_count"] > 0 or x["meals_logged"] > 0 or x["funds_allocated"] > 0
+            for x in enriched
+        )
         return self._send_json(200, {
             "week_start": wk_start,
             "week_end": wk_end,
+            "week_has_data": week_has_data,
             "stations": enriched,
             "ranked": ranked,
             "look_first": [s for s in ranked if s["score"] >= 9][:8],
@@ -1883,6 +2167,11 @@ class MMASHandler(BaseHTTPRequestHandler):
                 "pending_shops": pending_shops,
                 "flagged_sync": flagged_sync,
                 "overdue_findings": overdue_findings,
+                "findings_raised": total_findings_raised,
+                "findings_resolved": total_findings_resolved,
+                "visits_completed": total_visits_completed,
+                "visits_scheduled": total_visits_scheduled,
+                "funds_allocated": round(total_funds_allocated, 2),
                 "total_weekly_spend": round(total_weekly_spend, 2),
                 "total_meals_served": total_meals_served,
                 "total_weak_proofs": total_weak_proofs,
@@ -1894,67 +2183,105 @@ class MMASHandler(BaseHTTPRequestHandler):
             "disclaimer": "A warning score is not proof of wrongdoing. It only helps HQ choose where to look first.",
         })
 
-    def _api_hq_station(self, sid: str) -> None:
+    def _api_hq_station(self, sid: str, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor"))
         if not user:
             return
-        qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-        wk_start = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk_start = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
         wk_end = add_days(wk_start, 6)
         conn = get_conn()
         st = _row_dict(conn.execute("SELECT * FROM stations WHERE id = ?", (sid,)).fetchone())
         if not st:
             return self._send_error(404, "Station not found.")
-        score = compute_warning_score(sid)
-        budget = compute_station_budget(sid)
-        stocks = compute_stock_ledger(sid)
-        purchases = _rows_list(conn.execute("SELECT p.date, p.qty, p.unit_price, p.usual_price, p.total_amount, p.proof_type, p.bill_no, p.voucher_no, p.weak_proof, p.is_repeated_flag, f.name as item_name, f.unit, sp.name as supplier_name FROM purchases p JOIN food_items f ON f.id = p.item_id JOIN suppliers sp ON sp.id = p.supplier_id WHERE p.station_id = ? ORDER BY p.date DESC, p.id DESC LIMIT 20", (sid,)).fetchall())
-        deliveries = _rows_list(conn.execute("SELECT d.date, d.qty_sent, d.qty_weighed, d.shortage_pct, d.is_shortage_flag, d.checker_1, d.checker_2, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? ORDER BY d.date DESC LIMIT 12", (sid,)).fetchall())
-        meals = _rows_list(conn.execute("SELECT id, date, meal_type, planned_menu, actual_menu, served_as_planned, deviation_reason, people_served, people_present, photo_reused_flag FROM meal_logs WHERE station_id = ? ORDER BY date DESC, id DESC LIMIT 15", (sid,)).fetchall())
-        counts = _rows_list(conn.execute("SELECT week_start, cash_diff_pct, stock_diff_pct, signer_1, signer_2, flagged_to_hq, on_time FROM sunday_counts WHERE station_id = ? ORDER BY week_start DESC LIMIT 4", (sid,)).fetchall())
-        findings = _rows_list(conn.execute("SELECT * FROM audit_findings WHERE station_id = ? ORDER BY id DESC", (sid,)).fetchall())
-        fb = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ?", (sid,)).fetchall()
+        score = compute_warning_score(sid, week_start=wk_start)
+        budget = compute_station_budget(sid, week_start=wk_start)
+        stocks = compute_stock_ledger(sid, as_of_date=wk_end)
+        purchases = _rows_list(conn.execute("SELECT p.date, p.qty, p.unit_price, p.usual_price, p.total_amount, p.proof_type, p.bill_no, p.voucher_no, p.weak_proof, p.is_repeated_flag, f.name as item_name, f.unit, sp.name as supplier_name FROM purchases p JOIN food_items f ON f.id = p.item_id JOIN suppliers sp ON sp.id = p.supplier_id WHERE p.station_id = ? AND p.date >= ? AND p.date <= ? ORDER BY p.date DESC, p.id DESC LIMIT 30", (sid, wk_start, wk_end)).fetchall())
+        deliveries = _rows_list(conn.execute("SELECT d.date, d.qty_sent, d.qty_weighed, d.shortage_pct, d.is_shortage_flag, d.checker_1, d.checker_2, f.name as item_name, f.unit FROM ration_deliveries d JOIN food_items f ON f.id = d.item_id WHERE d.station_id = ? AND d.date >= ? AND d.date <= ? ORDER BY d.date DESC LIMIT 20", (sid, wk_start, wk_end)).fetchall())
+        meals = _rows_list(conn.execute("SELECT id, date, meal_type, planned_menu, actual_menu, served_as_planned, deviation_reason, people_served, people_present, photo_reused_flag FROM meal_logs WHERE station_id = ? AND date >= ? AND date <= ? ORDER BY date DESC, id DESC LIMIT 30", (sid, wk_start, wk_end)).fetchall())
+        counts = _rows_list(conn.execute("SELECT week_start, book_cash, counted_cash, cash_diff_pct, book_stock_value, counted_stock_value, stock_diff_pct, signer_1, signer_2, flagged_to_hq, on_time FROM sunday_counts WHERE station_id = ? AND week_start = ? ORDER BY week_start DESC", (sid, wk_start)).fetchall())
+        findings = _rows_list(conn.execute("SELECT * FROM audit_findings WHERE station_id = ? AND week_start = ? ORDER BY id DESC", (sid, wk_start)).fetchall())
+        visits = _rows_list(conn.execute("SELECT * FROM audit_visits WHERE station_id = ? AND COALESCE(week_start, substr(visit_date,1,10)) >= ? AND COALESCE(week_start, substr(visit_date,1,10)) <= ? ORDER BY visit_date DESC, id DESC", (sid, wk_start, wk_end)).fetchall())
+        fb = conn.execute("SELECT rating FROM meal_feedback WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk_start, wk_end)).fetchall()
         fb_avg = round(sum(int(r["rating"]) for r in fb) / len(fb), 2) if len(fb) >= 5 else None
         fb_dist = {str(k): sum(1 for r in fb if int(r["rating"]) == k) for k in range(1, 6)}
-        att_days = int(conn.execute("SELECT COUNT(DISTINCT date) FROM attendance_locks WHERE station_id = ? AND date >= ? AND date <= ?", (sid, wk_start, wk_end)).fetchone()[0])
-        latest_rep = _row_dict(conn.execute("SELECT id, title, week_start, week_end, status, submitted_by, submitted_at, reviewed_by, reviewed_at, review_note FROM station_reports WHERE station_id = ? ORDER BY id DESC LIMIT 1", (sid,)).fetchone())
+        att_rows = conn.execute(
+            """
+            SELECT l.date, l.count_temp_duty,
+                   SUM(CASE WHEN r.status = 'Present' THEN 1 ELSE 0 END) as present_cnt,
+                   SUM(CASE WHEN r.status = 'Temporary duty' THEN 1 ELSE 0 END) as td_cnt,
+                   SUM(CASE WHEN r.status IN ('On leave','R&R','Absent') THEN 1 ELSE 0 END) as away_cnt,
+                   COUNT(r.id) as total_cnt
+            FROM attendance_locks l
+            LEFT JOIN attendance_records r ON r.station_id = l.station_id AND r.date = l.date AND r.is_current = 1
+            WHERE l.station_id = ? AND l.date >= ? AND l.date <= ?
+            GROUP BY l.date
+            ORDER BY l.date ASC
+            """,
+            (sid, wk_start, wk_end),
+        ).fetchall()
+        attendance_days = [
+            {
+                "date": r["date"],
+                "present": int(r["present_cnt"] or 0),
+                "temp_duty": int(r["td_cnt"] or 0),
+                "away": int(r["away_cnt"] or 0),
+                "total": int(r["total_cnt"] or 0),
+                "eligible": int(r["present_cnt"] or 0) + (int(r["td_cnt"] or 0) if r["count_temp_duty"] else 0),
+            }
+            for r in att_rows
+        ]
+        fund_rel = _row_dict(conn.execute("SELECT * FROM fund_releases WHERE station_id = ? AND week_start = ?", (sid, wk_start)).fetchone())
+        latest_rep = _row_dict(conn.execute("SELECT id, title, week_start, week_end, status, submitted_by, submitted_at, reviewed_by, reviewed_at, review_note FROM station_reports WHERE station_id = ? AND week_start = ? ORDER BY id DESC LIMIT 1", (sid, wk_start)).fetchone())
         return self._send_json(200, {
             "station": st,
             "week_start": wk_start,
             "week_end": wk_end,
             "warning": score,
             "budget": budget,
+            "fund_release": fund_rel,
             "stock_summary": {
                 "low": sum(1 for x in stocks if x["status"] == "low"),
                 "amber": sum(1 for x in stocks if x["status"] == "amber"),
-                "ok": sum(1 for x in stocks if x["status"] == "ok"),
+                "ok": sum(1 for x in stocks if x["status"] == "enough"),
                 "items": stocks,
             },
-            "attendance_days_logged": att_days,
+            "attendance_days_logged": len(attendance_days),
+            "attendance_days": attendance_days,
             "purchases": purchases,
             "deliveries": deliveries,
             "meals": meals,
             "sunday_counts": counts,
             "findings": findings,
+            "visits": visits,
             "latest_report": latest_rep,
             "feedback": {"count": len(fb), "average": fb_avg, "hidden": len(fb) < 5, "distribution": fb_dist},
         })
 
     # ======================== AUDIT VISITS & FINDINGS ========================
-    def _api_audit_get(self) -> None:
+    def _api_audit_get(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor"))
         if not user:
             return
+        wk_param = qs.get("week_start")
+        use_all = wk_param == "all"
+        wk = snap_to_monday(wk_param) if (not use_all and is_safe_date(wk_param)) else week_monday_iso()
+        wk_end = add_days(wk, 6)
         conn = get_conn()
-        visits = _rows_list(conn.execute("SELECT v.*, s.name as station_name FROM audit_visits v JOIN stations s ON s.id = v.station_id ORDER BY v.visit_date DESC, v.id DESC").fetchall())
-        findings = _rows_list(conn.execute("SELECT f.*, s.name as station_name FROM audit_findings f JOIN stations s ON s.id = f.station_id ORDER BY CASE f.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, f.id DESC").fetchall())
+        if use_all:
+            visits = _rows_list(conn.execute("SELECT v.*, s.name as station_name FROM audit_visits v JOIN stations s ON s.id = v.station_id ORDER BY v.visit_date DESC, v.id DESC").fetchall())
+            findings = _rows_list(conn.execute("SELECT f.*, s.name as station_name FROM audit_findings f JOIN stations s ON s.id = f.station_id ORDER BY CASE f.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, f.id DESC").fetchall())
+        else:
+            visits = _rows_list(conn.execute("SELECT v.*, s.name as station_name FROM audit_visits v JOIN stations s ON s.id = v.station_id WHERE COALESCE(v.week_start, substr(v.visit_date,1,10)) >= ? AND COALESCE(v.week_start, substr(v.visit_date,1,10)) <= ? ORDER BY v.visit_date DESC, v.id DESC", (wk, wk_end)).fetchall())
+            findings = _rows_list(conn.execute("SELECT f.*, s.name as station_name FROM audit_findings f JOIN stations s ON s.id = f.station_id WHERE f.week_start = ? ORDER BY CASE f.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, f.id DESC", (wk,)).fetchall())
         counts = {
             "open": sum(1 for f in findings if f["status"] == "open"),
             "overdue": sum(1 for f in findings if f["status"] == "overdue"),
-            "scheduled": sum(1 for v in visits if v["status"] == "scheduled"),
             "closed": sum(1 for f in findings if f["status"] == "closed"),
+            "scheduled": sum(1 for v in visits if v["status"] == "scheduled"),
+            "completed": sum(1 for v in visits if v["status"] == "completed"),
         }
-        return self._send_json(200, {"visits": visits, "findings": findings, "counts": counts})
+        return self._send_json(200, {"week_start": "all" if use_all else wk, "week_end": None if use_all else wk_end, "visits": visits, "findings": findings, "counts": counts})
 
     def _api_audit_visit_post(self) -> None:
         user = self._require_auth(("hq",))
@@ -1971,28 +2298,39 @@ class MMASHandler(BaseHTTPRequestHandler):
         conn = get_conn()
         if not conn.execute("SELECT 1 FROM stations WHERE id = ?", (sid,)).fetchone():
             return self._send_error(400, "Station not found.")
+        wk = snap_to_monday(visit_date)
         conn.execute(
-            "INSERT INTO audit_visits (station_id,visit_date,note,status,scheduled_by,created_at) VALUES (?,?,?,'scheduled',?,?)",
-            (sid, visit_date, note or "Unannounced check based on warning review", user["name"], now_utc_iso()),
+            "INSERT INTO audit_visits (station_id,week_start,visit_date,note,status,scheduled_by,created_at) VALUES (?,?,?,?,'scheduled',?,?)",
+            (sid, wk, visit_date, note or "Unannounced check based on warning review", user["name"], now_utc_iso()),
         )
         conn.commit()
         log_audit_trail(user["name"], user["role"], sid, "schedule_visit", "audit_visits", f"Scheduled surprise visit for {sid} on {visit_date}", "HQ-WEB-01")
         return self._send_json(201, {"ok": True, "message": f"Surprise visit scheduled for {sid} on {visit_date}."})
 
     def _api_audit_visit_patch(self, visit_id: int) -> None:
-        user = self._require_auth(("hq",))
+        user = self._require_auth(("hq", "auditor"))
         if not user:
             return
         body = self._read_json()
         if body is None:
             return
         status = sanitize_str(body.get("status"), 20)
+        summary = sanitize_str(body.get("findings_summary"), 400)
         if status not in ("scheduled", "completed", "cancelled"):
             return self._send_error(400, "Invalid visit status.")
         conn = get_conn()
-        conn.execute("UPDATE audit_visits SET status=? WHERE id=?", (status, visit_id))
+        v = conn.execute("SELECT station_id FROM audit_visits WHERE id = ?", (visit_id,)).fetchone()
+        if not v:
+            return self._send_error(404, "Visit not found.")
+        if status == "completed":
+            conn.execute(
+                "UPDATE audit_visits SET status=?, completed_by=?, completed_at=?, findings_summary=COALESCE(NULLIF(?,''), findings_summary) WHERE id=?",
+                (status, user["name"], now_utc_iso(), summary, visit_id),
+            )
+        else:
+            conn.execute("UPDATE audit_visits SET status=? WHERE id=?", (status, visit_id))
         conn.commit()
-        log_audit_trail(user["name"], user["role"], None, "update_visit", "audit_visits", f"Visit #{visit_id} marked {status}", "HQ-WEB-01")
+        log_audit_trail(user["name"], user["role"], v["station_id"], "update_visit", "audit_visits", f"Visit #{visit_id} marked {status}" + (f": {summary}" if summary else ""), "HQ-WEB-01")
         return self._send_json(200, {"ok": True, "message": f"Visit marked {status}."})
 
     def _api_audit_finding_post(self) -> None:
@@ -2007,6 +2345,8 @@ class MMASHandler(BaseHTTPRequestHandler):
         severity = sanitize_str(body.get("severity") or "medium", 20).lower()
         owner = sanitize_str(body.get("responsible_person"), 100)
         deadline = sanitize_str(body.get("deadline"), 12)
+        wk = snap_to_monday(body.get("week_start") or week_monday_iso())
+        source_type = sanitize_str(body.get("source_type") or "inspection", 40)
         if not finding or not owner or not is_safe_date(deadline):
             return self._send_error(400, "Finding description, responsible person, and deadline are required.")
         if severity not in ("low", "medium", "high"):
@@ -2016,11 +2356,11 @@ class MMASHandler(BaseHTTPRequestHandler):
             return self._send_error(400, "Station not found.")
         now = now_utc_iso()
         conn.execute(
-            "INSERT INTO audit_findings (station_id,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,'open',?,?,?)",
-            (sid, finding, severity, owner, deadline, user["name"], now, now),
+            "INSERT INTO audit_findings (station_id,week_start,source_type,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'open',?,?,?)",
+            (sid, wk, source_type, finding, severity, owner, deadline, user["name"], now, now),
         )
         conn.commit()
-        log_audit_trail(user["name"], user["role"], sid, "add_finding", "audit_findings", f"Added {severity} finding (owner: {owner}, due {deadline}): {finding[:100]}", "AUDIT")
+        log_audit_trail(user["name"], user["role"], sid, "add_finding", "audit_findings", f"Added {severity} finding for week {wk} (owner: {owner}, due {deadline}): {finding[:100]}", "AUDIT")
         return self._send_json(201, {"ok": True, "message": "Audit finding added (append-only; original records unchanged)."})
 
     def _api_audit_finding_patch(self, finding_id: int) -> None:
@@ -2031,42 +2371,54 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         status = sanitize_str(body.get("status"), 20)
+        resolution_note = sanitize_str(body.get("resolution_note"), 400)
         if status not in ("open", "overdue", "closed"):
             return self._send_error(400, "Status must be open, overdue, or closed.")
         conn = get_conn()
         f = conn.execute("SELECT station_id FROM audit_findings WHERE id = ?", (finding_id,)).fetchone()
         if not f:
             return self._send_error(404, "Finding not found.")
-        conn.execute("UPDATE audit_findings SET status=?, updated_at=? WHERE id=?", (status, now_utc_iso(), finding_id))
+        now = now_utc_iso()
+        if status == "closed":
+            note_val = resolution_note or "Verified and closed by HQ."
+            conn.execute(
+                "UPDATE audit_findings SET status=?, resolved_by=?, resolved_at=?, resolution_note=?, updated_at=? WHERE id=?",
+                (status, user["name"], now, note_val, now, finding_id),
+            )
+        else:
+            conn.execute("UPDATE audit_findings SET status=?, updated_at=? WHERE id=?", (status, now, finding_id))
         conn.commit()
-        log_audit_trail(user["name"], user["role"], f["station_id"], "update_finding", "audit_findings", f"Finding #{finding_id} status -> {status}", "HQ-WEB-01")
+        log_audit_trail(user["name"], user["role"], f["station_id"], "update_finding", "audit_findings", f"Finding #{finding_id} status -> {status}" + (f" ({resolution_note})" if resolution_note else ""), "HQ-WEB-01")
         return self._send_json(200, {"ok": True, "message": f"Finding marked {status}."})
 
     # ======================== REPORTS & CSV ========================
-    def _api_reports_get(self) -> None:
+    def _api_reports_get(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor", "accounts"))
         if not user:
             return
-        return self._send_json(200, compute_targets_and_report())
+        wk = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        return self._send_json(200, compute_targets_and_report(week_start=wk))
 
-    def _api_reports_csv(self) -> None:
+    def _api_reports_csv(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor", "accounts"))
         if not user:
             return
-        report = compute_targets_and_report()
-        headers = ["Station ID", "Station Name", "Province", "Personnel", "Est Meals (Month)", "Approved Funds (Week Rs)", "Total Spent (Rs)", "Cost per Meal (Rs)", "Avg Rating", "Ratings Count", "Warning Score", "Warning Level"]
+        wk = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        report = compute_targets_and_report(week_start=wk)
+        headers = ["Station ID", "Station Name", "Province", "Week Start", "Personnel", "Attendance Days", "Person-Days", "Meals Logged", "Meals Served", "Approved Funds (Week Rs)", "Total Spent (Rs)", "Closing Stock Value (Rs)", "Cost per Meal (Rs)", "Avg Rating", "Ratings Count", "Warning Score", "Warning Level"]
         lines = [",".join(csv_cell(h) for h in headers)]
         for s in report["stations"]:
             avg_txt = f"{s['avg_rating']:.1f}" if s["avg_rating"] is not None else "Hidden (<5)"
             lines.append(",".join(csv_cell(v) for v in [
-                s["station_id"], s["station_name"], s["province"], s["personnel_count"],
-                s["meals_logged_month"], s["funds_approved_week"], s["total_spent"],
+                s["station_id"], s["station_name"], s["province"], report["week_start"], s["personnel_count"],
+                s["attendance_days"], s["attendance_person_days"], s["meals_logged_week"], s["meals_served_week"],
+                s["funds_approved_week"], s["total_spent"], s["closing_stock_value"],
                 s["cost_per_meal"], avg_txt, s["rating_count"], s["warning_score"], s["warning_level"],
             ]))
         payload = ("\r\n".join(lines) + "\r\n").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/csv; charset=utf-8")
-        self.send_header("Content-Disposition", 'attachment; filename="mmas_station_report.csv"')
+        self.send_header("Content-Disposition", f'attachment; filename="mmas_station_report_{wk}.csv"')
         self.send_header("Content-Length", str(len(payload)))
         self._send_security_headers(is_api=True)
         self.end_headers()
@@ -2075,10 +2427,11 @@ class MMASHandler(BaseHTTPRequestHandler):
     # ======================== COMPLETE STATION REPORT -> HQ APPROVAL & AUDIT ========================
     def _build_station_report_data(self, sid: str, week_start: str) -> dict[str, Any]:
         conn = get_conn()
+        week_start = snap_to_monday(week_start)
         week_end = add_days(week_start, 6)
         st_row = conn.execute("SELECT * FROM stations WHERE id = ?", (sid,)).fetchone()
         station = dict(st_row) if st_row else {"id": sid, "name": sid, "short_name": sid, "city": "", "province": "", "personnel_count": 36}
-        budget = compute_station_budget(sid)
+        budget = compute_station_budget(sid, week_start=week_start)
 
         # Expenses & proofs
         purchases = _rows_list(conn.execute(
@@ -2111,8 +2464,8 @@ class MMASHandler(BaseHTTPRequestHandler):
                 "second_checker": p.get("second_checker"),
             })
 
-        # Stocks ledger (includes actual meal usage deductions)
-        stocks = compute_stock_ledger(sid)
+        # Stocks ledger as of week_end (includes actual meal usage deductions)
+        stocks = compute_stock_ledger(sid, as_of_date=week_end)
 
         # Meals logged + ingredient usage deductions
         meals = _rows_list(conn.execute(
@@ -2190,6 +2543,14 @@ class MMASHandler(BaseHTTPRequestHandler):
                 "second_checker": d["checker_2"],
             })
 
+        att_lock_cnt = int(conn.execute("SELECT COUNT(DISTINCT date) FROM attendance_locks WHERE station_id = ? AND date >= ? AND date <= ?", (sid, week_start, week_end)).fetchone()[0])
+        att_rows = conn.execute("SELECT status FROM attendance_records WHERE station_id = ? AND date >= ? AND date <= ? AND is_current = 1", (sid, week_start, week_end)).fetchall()
+        att_pd = sum(1 for r in att_rows if r["status"] in ("Present", "Temporary duty"))
+        att_ex = sum(1 for r in att_rows if r["status"] not in ("Present", "Temporary duty"))
+        fund_rel = _row_dict(conn.execute("SELECT * FROM fund_releases WHERE station_id = ? AND week_start = ?", (sid, week_start)).fetchone())
+        audit_findings = _rows_list(conn.execute("SELECT id, finding, severity, responsible_person, deadline, status, resolved_by, resolved_at, resolution_note FROM audit_findings WHERE station_id = ? AND week_start = ? ORDER BY id DESC", (sid, week_start)).fetchall())
+        audit_visits = _rows_list(conn.execute("SELECT id, visit_date, status, scheduled_by, completed_by, completed_at, findings_summary FROM audit_visits WHERE station_id = ? AND COALESCE(week_start, substr(visit_date,1,10)) >= ? AND COALESCE(week_start, substr(visit_date,1,10)) <= ? ORDER BY visit_date DESC", (sid, week_start, week_end)).fetchall())
+
         return {
             "station": {
                 "id": station["id"],
@@ -2201,6 +2562,8 @@ class MMASHandler(BaseHTTPRequestHandler):
             },
             "week_start": week_start,
             "week_end": week_end,
+            "attendance_summary": {"days_logged": att_lock_cnt, "person_days": att_pd, "excluded_days": att_ex},
+            "fund_release": fund_rel,
             "budget": budget,
             "expenses": expense_rows,
             "expenses_total": round(sum(float(p["total_amount"]) for p in expense_rows), 2),
@@ -2210,6 +2573,8 @@ class MMASHandler(BaseHTTPRequestHandler):
             "meals": meal_rows,
             "meals_total_served": sum(int(m["people_served"]) for m in meal_rows),
             "meals_total_cost": round(sum(float(m["meal_stock_cost"]) for m in meal_rows), 2),
+            "audit_findings": audit_findings,
+            "audit_visits": audit_visits,
             "feedback": {
                 "total_count": fb_total,
                 "avg_rating": fb_avg,
@@ -2225,7 +2590,7 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         sid = self._resolve_station(user, qs.get("station_id"))
-        wk = qs.get("week_start") if is_safe_date(qs.get("week_start")) else week_monday_iso()
+        wk = snap_to_monday(qs.get("week_start")) if is_safe_date(qs.get("week_start")) else week_monday_iso()
         return self._send_json(200, self._build_station_report_data(sid, wk))
 
     def _api_station_reports_list(self, qs: dict[str, str]) -> None:
@@ -2233,46 +2598,35 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not user:
             return
         conn = get_conn()
+        wk_param = qs.get("week_start")
+        use_all = wk_param == "all"
+        wk = snap_to_monday(wk_param) if (not use_all and wk_param and is_safe_date(wk_param)) else (None if use_all else week_monday_iso())
+        where_parts: list[str] = []
+        params: list[Any] = []
         if user["role"] == "station_in_charge":
-            sid = self._resolve_station(user, None)
-            rows = _rows_list(conn.execute(
-                """
-                SELECT r.id, r.station_id, s.name as station_name, r.week_start, r.week_end, r.title, r.notes,
-                       r.status, r.submitted_by, r.submitted_at, r.reviewed_by, r.reviewed_at, r.review_note,
-                       r.summary_json, r.proofs_json
-                FROM station_reports r
-                JOIN stations s ON s.id = r.station_id
-                WHERE r.station_id = ?
-                ORDER BY r.id DESC LIMIT 50
-                """,
-                (sid,),
-            ).fetchall())
+            where_parts.append("r.station_id = ?")
+            params.append(self._resolve_station(user, None))
         else:
             status_f = sanitize_str(qs.get("status"), 20)
             if status_f in ("submitted", "approved", "returned", "audit_flagged"):
-                rows = _rows_list(conn.execute(
-                    """
-                    SELECT r.id, r.station_id, s.name as station_name, r.week_start, r.week_end, r.title, r.notes,
-                           r.status, r.submitted_by, r.submitted_at, r.reviewed_by, r.reviewed_at, r.review_note,
-                           r.summary_json, r.proofs_json
-                    FROM station_reports r
-                    JOIN stations s ON s.id = r.station_id
-                    WHERE r.status = ?
-                    ORDER BY r.id DESC LIMIT 100
-                    """,
-                    (status_f,),
-                ).fetchall())
-            else:
-                rows = _rows_list(conn.execute(
-                    """
-                    SELECT r.id, r.station_id, s.name as station_name, r.week_start, r.week_end, r.title, r.notes,
-                           r.status, r.submitted_by, r.submitted_at, r.reviewed_by, r.reviewed_at, r.review_note,
-                           r.summary_json, r.proofs_json
-                    FROM station_reports r
-                    JOIN stations s ON s.id = r.station_id
-                    ORDER BY r.id DESC LIMIT 100
-                    """
-                ).fetchall())
+                where_parts.append("r.status = ?")
+                params.append(status_f)
+        if wk:
+            where_parts.append("r.week_start = ?")
+            params.append(wk)
+        where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        rows = _rows_list(conn.execute(
+            f"""
+            SELECT r.id, r.station_id, s.name as station_name, r.week_start, r.week_end, r.title, r.notes,
+                   r.status, r.submitted_by, r.submitted_at, r.reviewed_by, r.reviewed_at, r.review_note,
+                   r.summary_json, r.proofs_json
+            FROM station_reports r
+            JOIN stations s ON s.id = r.station_id
+            {where_sql}
+            ORDER BY r.id DESC LIMIT 100
+            """,
+            tuple(params),
+        ).fetchall())
         for r in rows:
             try:
                 summ = json.loads(r.pop("summary_json"))
@@ -2290,13 +2644,15 @@ class MMASHandler(BaseHTTPRequestHandler):
                 r["feedback_count"] = 0
                 r["proof_count"] = 0
                 r["weak_proof_count"] = 0
+        c_where = "WHERE week_start = ?" if wk else ""
+        c_params = (wk,) if wk else ()
         counts = {
-            "submitted": conn.execute("SELECT COUNT(*) FROM station_reports WHERE status = 'submitted'").fetchone()[0],
-            "approved": conn.execute("SELECT COUNT(*) FROM station_reports WHERE status = 'approved'").fetchone()[0],
-            "returned": conn.execute("SELECT COUNT(*) FROM station_reports WHERE status = 'returned'").fetchone()[0],
-            "audit_flagged": conn.execute("SELECT COUNT(*) FROM station_reports WHERE status = 'audit_flagged'").fetchone()[0],
+            "submitted": conn.execute(f"SELECT COUNT(*) FROM station_reports {c_where}{' AND ' if c_where else 'WHERE '}status = 'submitted'", c_params).fetchone()[0],
+            "approved": conn.execute(f"SELECT COUNT(*) FROM station_reports {c_where}{' AND ' if c_where else 'WHERE '}status = 'approved'", c_params).fetchone()[0],
+            "returned": conn.execute(f"SELECT COUNT(*) FROM station_reports {c_where}{' AND ' if c_where else 'WHERE '}status = 'returned'", c_params).fetchone()[0],
+            "audit_flagged": conn.execute(f"SELECT COUNT(*) FROM station_reports {c_where}{' AND ' if c_where else 'WHERE '}status = 'audit_flagged'", c_params).fetchone()[0],
         }
-        return self._send_json(200, {"reports": rows, "counts": counts})
+        return self._send_json(200, {"week_start": "all" if use_all else wk, "reports": rows, "counts": counts})
 
     def _api_station_report_detail(self, report_id: int) -> None:
         user = self._require_auth(("station_in_charge", "hq", "auditor", "accounts"))
@@ -2324,9 +2680,10 @@ class MMASHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         sid = self._resolve_station(user, body.get("station_id"))
-        wk = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
-        if not is_safe_date(wk):
+        wk_raw = sanitize_str(body.get("week_start") or week_monday_iso(), 12)
+        if not is_safe_date(wk_raw):
             return self._send_error(400, "Invalid week start date.")
+        wk = snap_to_monday(wk_raw)
         title = sanitize_str(body.get("title"), 120) or f"Weekly Station Report — {sid} ({wk})"
         notes = sanitize_str(body.get("notes"), 800)
         extra_name = sanitize_str(body.get("extra_proof_name"), 120)
@@ -2389,8 +2746,8 @@ class MMASHandler(BaseHTTPRequestHandler):
         )
         if status == "audit_flagged":
             conn.execute(
-                "INSERT INTO audit_findings (station_id,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,'high',?,?,'open',?,?,?)",
-                (row["station_id"], f"Report #{report_id} ({row['week_start']}) flagged: {note}", f"SI ({row['station_id']})", add_days(today_iso(), 7), user["name"], now, now),
+                "INSERT INTO audit_findings (station_id,week_start,source_type,finding,severity,responsible_person,deadline,status,created_by,created_at,updated_at) VALUES (?,?,'station_report',?,'high',?,?,'open',?,?,?)",
+                (row["station_id"], snap_to_monday(row["week_start"]), f"Report #{report_id} ({row['week_start']}) flagged: {note}", f"SI ({row['station_id']})", add_days(today_iso(), 7), user["name"], now, now),
             )
         conn.commit()
         log_audit_trail(user["name"], user["role"], row["station_id"], f"report_{status}", "station_reports", f"Report #{report_id} marked {status}: {note or 'Approved'}", "HQ-WEB-01")
@@ -2401,18 +2758,28 @@ class MMASHandler(BaseHTTPRequestHandler):
         user = self._require_auth()
         if not user:
             return
+        wk_param = qs.get("week_start")
+        use_all = wk_param == "all"
+        wk = snap_to_monday(wk_param) if (not use_all and wk_param and is_safe_date(wk_param)) else (None if use_all else week_monday_iso())
+        wk_end = add_days(wk, 6) if wk else None
         conn = get_conn()
         if user["role"] in ("hq", "auditor", "accounts"):
-            rows = _rows_list(conn.execute("SELECT * FROM sync_logs ORDER BY CASE status WHEN 'flagged' THEN 0 ELSE 1 END, id DESC LIMIT 60").fetchall())
+            if wk:
+                rows = _rows_list(conn.execute("SELECT * FROM sync_logs WHERE substr(received_at,1,10) >= ? AND substr(received_at,1,10) <= ? ORDER BY CASE status WHEN 'flagged' THEN 0 ELSE 1 END, id DESC LIMIT 60", (wk, wk_end)).fetchall())
+            else:
+                rows = _rows_list(conn.execute("SELECT * FROM sync_logs ORDER BY CASE status WHEN 'flagged' THEN 0 ELSE 1 END, id DESC LIMIT 60").fetchall())
         else:
             sid = self._resolve_station(user, qs.get("station_id"))
-            rows = _rows_list(conn.execute("SELECT * FROM sync_logs WHERE station_id = ? ORDER BY id DESC LIMIT 40", (sid,)).fetchall())
+            if wk:
+                rows = _rows_list(conn.execute("SELECT * FROM sync_logs WHERE station_id = ? AND substr(received_at,1,10) >= ? AND substr(received_at,1,10) <= ? ORDER BY id DESC LIMIT 40", (sid, wk, wk_end)).fetchall())
+            else:
+                rows = _rows_list(conn.execute("SELECT * FROM sync_logs WHERE station_id = ? ORDER BY id DESC LIMIT 40", (sid,)).fetchall())
         for r in rows:
             try:
                 r["payload"] = json.loads(r.pop("payload_json"))
             except Exception:
                 r["payload"] = {}
-        return self._send_json(200, {"logs": rows})
+        return self._send_json(200, {"week_start": "all" if use_all else wk, "logs": rows})
 
     def _api_sync_upload(self) -> None:
         user = self._require_auth()
@@ -2492,16 +2859,22 @@ class MMASHandler(BaseHTTPRequestHandler):
         if not row:
             return self._send_error(404, "Sync record not found.")
         updated_note = f"{row['conflict_note']} | Resolution: {note}"
-        conn.execute("UPDATE sync_logs SET status='reviewed', conflict_note=? WHERE id=?", (updated_note, log_id))
+        conn.execute("UPDATE sync_logs SET status='reviewed', conflict_note=?, resolved_by=?, resolved_at=? WHERE id=?", (updated_note, user["name"], now_utc_iso(), log_id))
         conn.commit()
         log_audit_trail(user["name"], user["role"], row["station_id"], "resolve_sync", "sync_logs", f"Reviewed sync #{log_id}: {note}", "HQ-WEB-01")
         return self._send_json(200, {"ok": True, "message": "Flagged sync record marked reviewed."})
 
     # ======================== IMMUTABLE AUDIT TRAIL ========================
-    def _api_audit_trail_get(self) -> None:
+    def _api_audit_trail_get(self, qs: dict[str, str]) -> None:
         user = self._require_auth(("hq", "auditor", "accounts"))
         if not user:
             return
+        wk_param = qs.get("week_start")
         conn = get_conn()
-        rows = _rows_list(conn.execute("SELECT * FROM audit_trail ORDER BY id DESC LIMIT 120").fetchall())
+        if wk_param and wk_param != "all" and is_safe_date(wk_param):
+            wk = snap_to_monday(wk_param)
+            wk_end = add_days(wk, 6)
+            rows = _rows_list(conn.execute("SELECT * FROM audit_trail WHERE substr(created_at,1,10) >= ? AND substr(created_at,1,10) <= ? ORDER BY id DESC LIMIT 120", (wk, wk_end)).fetchall())
+        else:
+            rows = _rows_list(conn.execute("SELECT * FROM audit_trail ORDER BY id DESC LIMIT 120").fetchall())
         return self._send_json(200, {"entries": rows})

@@ -421,7 +421,7 @@
       .join("");
 
     container.innerHTML = `
-      <svg class="pk-map-svg" viewBox="${viewState.x.toFixed(2)} ${viewState.y.toFixed(2)} ${viewState.w.toFixed(2)} ${viewState.h.toFixed(2)}" preserveAspectRatio="xMidYMid meet" aria-label="Interactive map of Pakistan showing all DES and MES station locations">
+      <svg class="pk-map-svg" viewBox="${viewState.x.toFixed(2)} ${viewState.y.toFixed(2)} ${viewState.w.toFixed(2)} ${viewState.h.toFixed(2)}" preserveAspectRatio="xMidYMid meet" aria-label="Interactive map of Pakistan showing all DES station locations">
         ${grat}
         <path class="pk-country" d="${toPath(PAKISTAN_BORDER)}" style="stroke-width:${(2.1 * fontScale).toFixed(2)}" />
         ${provSvg}

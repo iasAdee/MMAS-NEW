@@ -121,11 +121,30 @@ def is_valid_phone(phone: str) -> bool:
 
 
 def today_iso() -> str:
-    return "2026-12-27"
+    return "2026-12-29"
+
+
+def current_week_monday_iso() -> str:
+    return "2026-12-28"
+
+
+def previous_week_monday_iso() -> str:
+    return "2026-12-21"
 
 
 def week_monday_iso() -> str:
+    """Default reporting week (latest fully completed week with data)."""
     return "2026-12-21"
+
+
+def snap_to_monday(date_str: str | None) -> str:
+    if not date_str or not is_safe_date(date_str):
+        return week_monday_iso()
+    try:
+        d = dt.date.fromisoformat(date_str)
+        return (d - dt.timedelta(days=d.weekday())).isoformat()
+    except Exception:
+        return week_monday_iso()
 
 
 def add_days(date_str: str, days: int) -> str:

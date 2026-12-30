@@ -43,7 +43,7 @@ function renderSignIn() {
             MMAS · Sign in
           </div>
           <h1>Mess Management and Audit System</h1>
-          <p>Sign in to see the jobs allowed for your role. Sample data across 31 DES/MES stations.</p>
+          <p>Sign in to see the jobs allowed for your role. Sample data across ${state.meta?.stations?.length || 23} DES stations.</p>
         </div>
         <div class="signin-card">
           <div class="tabs" style="width:100%;display:grid;grid-template-columns:1fr 1fr;">
@@ -175,6 +175,11 @@ function bindSignInEvents() {
       state.user = res.user;
       state.selectedStation = res.user.station_id || "S11";
       state.menuParams.station_id = state.selectedStation;
+      state.menuResult = null;
+      state.menuSavedStatus = null;
+      state.menuDirty = false;
+      state.mealPhoto = "";
+      state.purchasePhoto = "";
       state.feedbackStation = state.selectedStation;
       state.ratedMeals = { breakfast: false, lunch: false, dinner: false };
       state.view = res.user.allowed_views[0] || "today";
@@ -196,6 +201,11 @@ function bindSignInEvents() {
       state.user = res.user;
       state.selectedStation = res.user.station_id || "S11";
       state.menuParams.station_id = state.selectedStation;
+      state.menuResult = null;
+      state.menuSavedStatus = null;
+      state.menuDirty = false;
+      state.mealPhoto = "";
+      state.purchasePhoto = "";
       state.feedbackStation = state.selectedStation;
       state.view = res.user.allowed_views[0] || "today";
       renderApp();
@@ -251,7 +261,7 @@ async function viewToday(root) {
     <div class="page-head">
       <div>
         <h1>Good day, ${esc(state.user.role_label)}</h1>
-        <p>${esc(fmtShortDate(data.today))} · ${esc(state.user.station_id ? "Station " + state.user.station_id : "All " + (state.meta?.stations?.length || 31) + " stations")}</p>
+        <p>${esc(fmtShortDate(data.today))} · ${esc(state.user.station_id ? "Station " + state.user.station_id : "All " + (state.meta?.stations?.length || 23) + " DES stations")}</p>
       </div>
     </div>
     <div class="check-list">
@@ -290,12 +300,14 @@ async function viewAttendance(root) {
       </div>
       ${stationPickerBar(sid, "att-st-sel")}
     </div>
+    ${renderWeekFilterBar(state.selectedWeek)}
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "daily" ? "active" : ""}" id="att-tab-daily">Daily attendance</button>
       <button type="button" class="tab-btn ${tab === "correction" ? "active" : ""}" id="att-tab-corr">Request a correction</button>
     </div>
     <div id="att-body"></div>
   `;
+  bindWeekFilterBar(root, () => viewAttendance(root));
   const stSel = document.getElementById("att-st-sel");
   if (stSel) stSel.onchange = () => { state.selectedStation = stSel.value; viewAttendance(root); };
   document.getElementById("att-tab-daily").onclick = () => { state.subTabs.attendance = "daily"; viewAttendance(root); };
@@ -355,7 +367,11 @@ async function viewAttendance(root) {
         <div class="table-wrap"><table><thead><tr><th>Person</th><th>Old status</th><th>Approval</th><th>Entered by</th></tr></thead>
         <tbody>${data.history.map((h) => `<tr><td>${esc(h.person_id)}</td><td>${esc(h.status)}</td><td>${esc(h.approval_no || "—")}</td><td class="subtle">${esc(h.entered_by)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
     `;
-    document.getElementById("att-date").onchange = (e) => { state.attDate = e.target.value; viewAttendance(root); };
+    document.getElementById("att-date").onchange = (e) => {
+      state.attDate = e.target.value;
+      if (state.attDate) state.selectedWeek = snapWeekMonday(state.attDate);
+      viewAttendance(root);
+    };
 
     const recompute = () => {
       let pres = 0, td = 0, away = 0;
@@ -481,11 +497,14 @@ async function viewAttendance(root) {
 async function viewCommittee(root) {
   const sid = state.user.station_id || state.selectedStation;
   const tab = state.subTabs.committee || "corrections";
+  const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start) : state.selectedWeek;
   const [corrData, scData] = await Promise.all([
-    api(`/api/corrections?station_id=${encodeURIComponent(sid)}`),
-    api(`/api/sunday-count?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(state.meta.week_start)}`),
+    api(`/api/corrections?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`),
+    api(`/api/sunday-count?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`),
   ]);
   const pending = corrData.corrections.filter((c) => c.status === "pending");
+  const pendingTotal = Number(corrData.pending_total ?? pending.length);
+  const otherWeekPending = Math.max(0, pendingTotal - pending.length);
 
   root.innerHTML = `
     <div class="page-head">
@@ -494,19 +513,22 @@ async function viewCommittee(root) {
         <p>Your independent second check makes station records trustworthy.</p>
       </div>
     </div>
+    ${renderWeekFilterBar(wk)}
+    ${otherWeekPending > 0 ? `<div class="banner amber">▲ There ${otherWeekPending === 1 ? "is" : "are"} <strong>${otherWeekPending}</strong> more pending attendance correction${otherWeekPending === 1 ? "" : "s"} in another week. Switch weeks above to review ${otherWeekPending === 1 ? "it" : "them"}.</div>` : ""}
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "corrections" ? "active" : ""}" id="com-tab-corr">Corrections to check (${pending.length})</button>
       <button type="button" class="tab-btn ${tab === "sunday" ? "active" : ""}" id="com-tab-sun">Sunday count</button>
     </div>
     <div id="com-body"></div>
   `;
+  bindWeekFilterBar(root, () => viewCommittee(root));
   document.getElementById("com-tab-corr").onclick = () => { state.subTabs.committee = "corrections"; viewCommittee(root); };
   document.getElementById("com-tab-sun").onclick = () => { state.subTabs.committee = "sunday"; viewCommittee(root); };
   const body = document.getElementById("com-body");
 
   if (tab === "corrections") {
     if (pending.length === 0) {
-      body.innerHTML = `<div class="card"><div class="banner green">✓ No pending attendance corrections waiting for your check.</div></div>`;
+      body.innerHTML = `<div class="card"><div class="banner green">✓ No pending attendance corrections for week ${esc(fmtWeekRange(wk))}.</div></div>`;
     } else {
       body.innerHTML = pending.map((c) => `
         <div class="card" data-cid="${c.id}">
@@ -633,10 +655,10 @@ async function viewCommittee(root) {
 }
 
 // ============================================================
-// WORKFLOW 4: FUND APPROVAL (ALL 25 STATIONS)
+// WORKFLOW 4: FUND APPROVAL (ALL DES STATIONS)
 // ============================================================
 async function viewFunds(root) {
-  const wk = state.meta.week_start;
+  const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start) : state.selectedWeek;
   const data = await api(`/api/funds?week_start=${encodeURIComponent(wk)}`);
   const waiting = data.stations.filter((s) => s.status === "waiting");
   const canApprove = state.user.role === "accounts";
@@ -650,6 +672,7 @@ async function viewFunds(root) {
       </div>
       <div class="subtle">Week starting <strong>${esc(data.week_start)}</strong></div>
     </div>
+    ${renderWeekFilterBar(wk)}
     <div class="kpi-grid">
       <div class="kpi green"><div class="kpi-label">Approved</div><div class="kpi-val">${data.summary.approved_count} / ${data.summary.total_stations}</div><div class="kpi-sub">stations</div></div>
       <div class="kpi amber"><div class="kpi-label">Waiting</div><div class="kpi-val">${data.summary.waiting_count}</div><div class="kpi-sub">stations</div></div>
@@ -692,6 +715,7 @@ async function viewFunds(root) {
       </div>
     </div>
   `;
+  bindWeekFilterBar(root, () => viewFunds(root));
   if (canApprove && waiting.length > 0) {
     const stSel = document.getElementById("fn-st");
     const amtInp = document.getElementById("fn-amt");
@@ -745,10 +769,14 @@ async function viewFunds(root) {
 // ============================================================
 async function viewPurchases(root) {
   const sid = state.user.station_id || state.selectedStation;
+  const wk = state.selectedWeek === "all" ? "all" : state.selectedWeek;
   const tab = state.subTabs.purchases || (state.user.role === "hq" ? "shops" : "new");
+  const supQs = new URLSearchParams();
+  if (state.user.role !== "hq") supQs.set("station_id", sid);
+  if (wk !== "all") supQs.set("week_start", wk);
   const [pData, sData] = await Promise.all([
-    api(`/api/purchases?station_id=${encodeURIComponent(sid)}`),
-    api(state.user.role === "hq" ? "/api/suppliers" : `/api/suppliers?station_id=${encodeURIComponent(sid)}`),
+    api(`/api/purchases?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`),
+    api(`/api/suppliers${supQs.toString() ? "?" + supQs.toString() : ""}`),
   ]);
   const stationShops = sData.suppliers.filter((s) => s.station_id === sid);
   const canEnter = state.user.role === "station_in_charge";
@@ -763,6 +791,7 @@ async function viewPurchases(root) {
       </div>
       ${stationPickerBar(sid, "pur-st-sel")}
     </div>
+    ${renderWeekFilterBar(wk, { allowAll: true })}
     <div class="kpi-grid">
       <div class="kpi teal"><div class="kpi-label">Total allocated budget</div><div class="kpi-val">${fmtRs(b.total_allocated)}</div><div class="kpi-sub">Opening ${fmtRs(b.opening_balance)} + Funds ${fmtRs(b.funds_allocated)}</div></div>
       <div class="kpi amber"><div class="kpi-label">Spent on purchases</div><div class="kpi-val">${fmtRs(b.total_purchases)}</div><div class="kpi-sub">${pData.purchases.length} bill(s) recorded</div></div>
@@ -771,11 +800,12 @@ async function viewPurchases(root) {
     </div>
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "new" ? "active" : ""}" id="p-tab-new">New purchase</button>
-      <button type="button" class="tab-btn ${tab === "history" ? "active" : ""}" id="p-tab-hist">Recent purchases (${pData.purchases.length})</button>
+      <button type="button" class="tab-btn ${tab === "history" ? "active" : ""}" id="p-tab-hist">Purchases (${pData.purchases.length})</button>
       <button type="button" class="tab-btn ${tab === "shops" ? "active" : ""}" id="p-tab-shops">Shops &amp; price history (${sData.suppliers.length})</button>
     </div>
     <div id="p-body"></div>
   `;
+  bindWeekFilterBar(root, () => viewPurchases(root));
   const stSel = document.getElementById("pur-st-sel");
   if (stSel) stSel.onchange = () => { state.selectedStation = stSel.value; viewPurchases(root); };
   document.getElementById("p-tab-new").onclick = () => { state.subTabs.purchases = "new"; viewPurchases(root); };
@@ -794,7 +824,7 @@ async function viewPurchases(root) {
         <div class="form-grid">
           <div class="form-row"><label for="pur-item">Item</label><select id="pur-item">${foodOptionsHtml(false, defaultItem)}</select></div>
           <div class="form-row"><label for="pur-shop">Shop / supplier</label><select id="pur-shop">${stationShops.map((s) => `<option value="${s.id}">${esc(s.name)} ${s.status === "pending" ? "(pending HQ)" : ""}</option>`).join("")}</select></div>
-          <div class="form-row"><label for="pur-date">Date</label><input type="date" id="pur-date" value="${esc(state.meta.today)}" /></div>
+          <div class="form-row"><label for="pur-date">Date</label><input type="date" id="pur-date" value="${esc(wk === "all" || wk === state.meta.current_week_start ? state.meta.today : shiftDate(wk, 6))}" /></div>
         </div>
         <div class="card-title" style="margin-top:12px;"><span class="step-num">2</span> How much, and at what price?</div>
         <div class="form-grid">
@@ -1010,10 +1040,11 @@ async function viewPurchases(root) {
 // ============================================================
 async function viewRation(root) {
   const sid = state.user.station_id || state.selectedStation;
+  const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start) : state.selectedWeek;
   const tab = state.subTabs.ration || "stock";
   const [stData, delData] = await Promise.all([
-    api(`/api/stock?station_id=${encodeURIComponent(sid)}`),
-    api(`/api/ration/deliveries?station_id=${encodeURIComponent(sid)}`),
+    api(`/api/stock?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`),
+    api(`/api/ration/deliveries?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`),
   ]);
   const canDeliver = ["station_in_charge", "committee"].includes(state.user.role);
   const canWaste = ["station_in_charge", "cook"].includes(state.user.role);
@@ -1022,10 +1053,11 @@ async function viewRation(root) {
     <div class="page-head">
       <div>
         <h1>Ration and stock</h1>
-        <p>Stock as of ${esc(fmtShortDate(stData.as_of))}. Days of cover = how long remaining stock lasts at today's headcount.</p>
+        <p>Stock as of ${esc(fmtShortDate(stData.as_of))}. Days of cover = how long remaining stock lasts at headcount.</p>
       </div>
       ${stationPickerBar(sid, "rat-st-sel")}
     </div>
+    ${renderWeekFilterBar(wk)}
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "stock" ? "active" : ""}" id="r-tab-stock">Stock now (${stData.summary.low_count} low)</button>
       <button type="button" class="tab-btn ${tab === "delivery" ? "active" : ""}" id="r-tab-del">Receive a delivery</button>
@@ -1033,6 +1065,7 @@ async function viewRation(root) {
     </div>
     <div id="r-body"></div>
   `;
+  bindWeekFilterBar(root, () => viewRation(root));
   const stSel = document.getElementById("rat-st-sel");
   if (stSel) stSel.onchange = () => { state.selectedStation = stSel.value; viewRation(root); };
   document.getElementById("r-tab-stock").onclick = () => { state.subTabs.ration = "stock"; viewRation(root); };
@@ -1172,6 +1205,64 @@ async function viewRation(root) {
 // ============================================================
 // WORKFLOW 10: INTELLIGENT MENU PLANNER
 // ============================================================
+function _recalcMenuTotalsAndStats(plan, targetCalories, existingStats) {
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const meatKeys = new Set(["chicken", "mutton", "beef", "fish"]);
+  const dailyTotals = days.map((day) => {
+    const m = plan[day] || {};
+    const b = m.breakfast || { calories: 0, cost_rs: 0, protein_g: 0, carbs_g: 0, fat_g: 0, fiber_g: 0, iron_mg: 0, sodium_mg: 0, main_protein_key: "" };
+    const l = m.lunch || { calories: 0, cost_rs: 0, protein_g: 0, carbs_g: 0, fat_g: 0, fiber_g: 0, iron_mg: 0, sodium_mg: 0, main_protein_key: "" };
+    const d = m.dinner || { calories: 0, cost_rs: 0, protein_g: 0, carbs_g: 0, fat_g: 0, fiber_g: 0, iron_mg: 0, sodium_mg: 0, main_protein_key: "" };
+    const calories = Math.round((Number(b.calories) || 0) + (Number(l.calories) || 0) + (Number(d.calories) || 0));
+    const cost_rs = Math.round((Number(b.cost_rs) || 0) + (Number(l.cost_rs) || 0) + (Number(d.cost_rs) || 0));
+    const protein_g = Math.round((Number(b.protein_g) || 0) + (Number(l.protein_g) || 0) + (Number(d.protein_g) || 0));
+    const carbs_g = Math.round((Number(b.carbs_g) || 0) + (Number(l.carbs_g) || 0) + (Number(d.carbs_g) || 0));
+    const fat_g = Math.round((Number(b.fat_g) || 0) + (Number(l.fat_g) || 0) + (Number(d.fat_g) || 0));
+    const fiber_g = Math.round((Number(b.fiber_g) || 0) + (Number(l.fiber_g) || 0) + (Number(d.fiber_g) || 0));
+    const iron_mg = Math.round(((Number(b.iron_mg) || 0) + (Number(l.iron_mg) || 0) + (Number(d.iron_mg) || 0)) * 10) / 10;
+    const sodium_mg = Math.round((Number(b.sodium_mg) || 0) + (Number(l.sodium_mg) || 0) + (Number(d.sodium_mg) || 0));
+    const has_meat = meatKeys.has(l.main_protein_key) || meatKeys.has(d.main_protein_key);
+    const tc = Math.max(1, Number(targetCalories) || 2800);
+    return {
+      day,
+      calories,
+      cost_rs,
+      protein_g,
+      carbs_g,
+      fat_g,
+      fiber_g,
+      iron_mg,
+      sodium_mg,
+      has_meat,
+      cal_within_12: Math.abs(calories - tc) / tc <= 0.12,
+    };
+  });
+  const avg = (k) => Math.round(dailyTotals.reduce((acc, dt) => acc + (Number(dt[k]) || 0), 0) / 7);
+  const avg_protein_g = avg("protein_g");
+  const avg_carbs_g = avg("carbs_g");
+  const avg_fat_g = avg("fat_g");
+  const macroTotal = Math.max(1, avg_protein_g * 4 + avg_carbs_g * 4 + avg_fat_g * 9);
+  const stats = {
+    ...(existingStats || {}),
+    avg_calories: avg("calories"),
+    avg_cost: avg("cost_rs"),
+    avg_protein_g,
+    avg_carbs_g,
+    avg_fat_g,
+    avg_fiber_g: avg("fiber_g"),
+    avg_iron_mg: Math.round((dailyTotals.reduce((acc, dt) => acc + (Number(dt.iron_mg) || 0), 0) / 7) * 10) / 10,
+    avg_sodium_mg: avg("sodium_mg"),
+    macro_pct: {
+      protein: Math.round((avg_protein_g * 4 / macroTotal) * 100),
+      carbs: Math.round((avg_carbs_g * 4 / macroTotal) * 100),
+      fat: Math.round((avg_fat_g * 9 / macroTotal) * 100),
+    },
+    days_within_tolerance: dailyTotals.filter((dt) => dt.cal_within_12).length,
+    meat_days_count: dailyTotals.filter((dt) => dt.has_meat).length,
+  };
+  return { daily_totals: dailyTotals, stats };
+}
+
 async function viewMenuPlanner(root) {
   const isHq = state.user.role === "hq";
   const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -1179,7 +1270,7 @@ async function viewMenuPlanner(root) {
   // STRICT ROLE SEPARATION: Non-HQ roles (Station in-charge, Cook, Auditor) are strictly VIEW-ONLY
   if (!isHq) {
     const sid = state.user.station_id || state.selectedStation || "S11";
-    const wk = state.meta.week_start || "2026-12-21";
+    const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start || "2026-12-21") : snapWeekMonday(state.selectedWeek);
     const data = await api(`/api/menus?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`);
     const stObj = (state.meta?.stations || []).find((s) => s.id === sid) || { id: sid, name: sid, city: "", province: "", distance_km: 0 };
     if (!data.menu) {
@@ -1187,31 +1278,44 @@ async function viewMenuPlanner(root) {
         <div class="page-head">
           <div>
             <h1>Weekly menu (view only)</h1>
-            <p>${esc(stObj.name)} · Week starting ${esc(wk)}</p>
+            <p>${esc(stObj.name)} · ${esc(fmtWeekRange(wk))}</p>
           </div>
-          ${stationPickerBar(sid, "mn-ro-st")}
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${stationPickerBar(sid, "mn-ro-st")}
+            <button type="button" class="btn btn-secondary btn-sm" id="mn-ro-refresh">↻ Refresh</button>
+          </div>
         </div>
-        <div class="banner info"><strong>View only:</strong> Weekly menus are planned and approved by HQ Officer (DC). No menu has been approved yet for ${esc(stObj.name)} for week ${esc(wk)}.</div>
+        ${renderWeekFilterBar(wk, { showNext: true })}
+        <div class="banner info"><strong>View only:</strong> Weekly menus are planned and approved by HQ Officer (DC). No menu has been saved yet for ${esc(stObj.name)} for week <strong>${esc(fmtWeekRange(wk))}</strong>.</div>
       `;
+      bindWeekFilterBar(root, () => viewMenuPlanner(root));
       const sel = document.getElementById("mn-ro-st");
       if (sel) sel.onchange = () => { state.selectedStation = sel.value; viewMenuPlanner(root); };
+      const refBtn = document.getElementById("mn-ro-refresh");
+      if (refBtn) refBtn.onclick = async () => { await refreshMeta(); viewMenuPlanner(root); };
       return;
     }
     const m = data.menu;
     const stats = m.stats || {};
     const w = m.weather_summary || {};
+    const isApproved = m.status === "approved";
+    const approvedLine = isApproved
+      ? `Approved by ${m.approved_by || "DC"}${m.approved_at ? " on " + fmtShortDate(String(m.approved_at).slice(0, 10)) : ""}`
+      : "Draft saved by HQ (not yet approved)";
     root.innerHTML = `
       <div class="page-head">
         <div>
-          <h1>Approved weekly menu (view only)</h1>
-          <p>${esc(stObj.name)} · Week ${esc(m.week_start)} · Approved by ${esc(m.approved_by || "HQ Officer (DC)")}</p>
+          <h1>${isApproved ? "Approved weekly menu" : "Weekly menu (draft)"} (view only)</h1>
+          <p>${esc(stObj.name)} (${esc(stObj.id)}) · ${esc(fmtWeekRange(m.week_start))} · ${esc(approvedLine)}</p>
         </div>
-        <div style="display:flex;align-items:center;gap:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           ${stationPickerBar(sid, "mn-ro-st")}
-          <span class="st-text ${m.status === "approved" ? "st-green" : "st-amber"}">${m.status === "approved" ? "✓ Approved by HQ" : "Draft (pending HQ approval)"}</span>
+          <span class="st-text ${isApproved ? "st-green" : "st-amber"}">${isApproved ? "✓ Approved by HQ" : "▲ Draft (pending approval)"}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="mn-ro-refresh">↻ Refresh</button>
         </div>
       </div>
-      <div class="banner info"><strong>View only:</strong> Menus are planned, customized, and approved exclusively by HQ. Follow this plan or log any deviation with a reason in <strong>Log a meal</strong>.</div>
+      ${renderWeekFilterBar(wk, { showNext: true })}
+      <div class="banner ${isApproved ? "green" : "amber"}"><strong>${isApproved ? "HQ-approved plan:" : "Draft only:"}</strong> ${isApproved ? `Issued by ${esc(m.approved_by || "DC")}. Follow this plan or log any deviation with a reason in <strong>Log a meal</strong>.` : "HQ has saved a draft for this week, but has not approved it yet. Click Refresh after HQ approves."}</div>
       <div class="kpi-grid">
         <div class="kpi teal"><div class="kpi-label">Avg calories / day</div><div class="kpi-val">${Number(stats.avg_calories || 2800).toLocaleString()}</div><div class="kpi-sub">target ${m.target_calories} kcal</div></div>
         <div class="kpi"><div class="kpi-label">Avg cost / day</div><div class="kpi-val">${fmtRs(stats.avg_cost || 0)}</div><div class="kpi-sub">budget ${fmtRs(m.budget_per_day)}</div></div>
@@ -1242,6 +1346,9 @@ async function viewMenuPlanner(root) {
     `;
     const sel = document.getElementById("mn-ro-st");
     if (sel) sel.onchange = () => { state.selectedStation = sel.value; viewMenuPlanner(root); };
+    const refBtn = document.getElementById("mn-ro-refresh");
+    if (refBtn) refBtn.onclick = async () => { await refreshMeta(); viewMenuPlanner(root); };
+    bindWeekFilterBar(root, () => viewMenuPlanner(root));
     root.querySelectorAll(".menu-cell").forEach((cell) => {
       cell.onclick = () => {
         const day = cell.getAttribute("data-day");
@@ -1249,7 +1356,7 @@ async function viewMenuPlanner(root) {
         const cur = (m.plan[day] || {})[mt];
         if (!cur) return;
         const ingsHtml = (cur.ingredients || []).map((i) => `<tr><td>${esc(i.item_id)}</td><td class="num">${i.qty_per_person} / person</td></tr>`).join("");
-        openModal(`${day} · ${mt.toUpperCase()} (View only)`, `${cur.name} — approved by HQ`, `
+        openModal(`${day} · ${mt.toUpperCase()} (View only)`, `${cur.name} — ${isApproved ? "approved by HQ" : "draft"}`, `
           <div class="banner teal">${cur.calories} kcal · ${cur.protein_g}g P · ${cur.carbs_g}g C · ${cur.fat_g}g F · Rs ${cur.cost_rs}<br><span class="subtle">${esc(cur.nutrition_note || "")}</span></div>
           <div class="table-wrap"><table><thead><tr><th>Ingredient</th><th class="num">Qty / person</th></tr></thead><tbody>${ingsHtml}</tbody></table></div>
           <p class="subtle" style="margin-top:10px;">Only HQ Officer (DC) can modify or swap dishes in the weekly menu.</p>
@@ -1260,26 +1367,83 @@ async function viewMenuPlanner(root) {
   }
 
   // HQ FULL PLANNER MODE
-  if (!state.menuResult) {
-    state.menuParams.station_id = state.menuParams.station_id || state.selectedStation || "S11";
-    state.menuResult = await api("/api/menus/generate", { method: "POST", body: state.menuParams });
+  const sid = state.menuParams.station_id || state.selectedStation || "S11";
+  const wk = state.selectedWeek === "all"
+    ? (state.meta.current_week_start || "2026-12-28")
+    : snapWeekMonday(state.selectedWeek);
+  state.menuParams.station_id = sid;
+  state.menuParams.week_start = wk;
+  state.selectedStation = sid;
+
+  if (!state.menuResult || state.menuResult.station?.id !== sid || state.menuResult.week_start !== wk) {
+    const savedResp = await api(`/api/menus?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(wk)}`);
+    if (savedResp.menu) {
+      const m = savedResp.menu;
+      const mpLoaded = {
+        ...state.menuParams,
+        station_id: sid,
+        week_start: wk,
+        target_calories: Number(m.target_calories) || 2800,
+        budget_per_day: Number(m.budget_per_day) || 450,
+        location_importance: m.location_importance || "balanced",
+        activity_profile: m.activity_profile || "standard",
+        weather_mode: m.weather_mode || "normal",
+      };
+      state.menuParams = mpLoaded;
+      const genForAlts = await api("/api/menus/generate", { method: "POST", body: mpLoaded });
+      const { daily_totals, stats } = _recalcMenuTotalsAndStats(m.plan, mpLoaded.target_calories, m.stats || genForAlts.stats);
+      state.menuResult = {
+        station: genForAlts.station,
+        weather: (m.weather_summary && Object.keys(m.weather_summary).length) ? m.weather_summary : genForAlts.weather,
+        week_start: wk,
+        plan: m.plan,
+        daily_totals,
+        shopping_list: (m.shopping_list && m.shopping_list.length) ? m.shopping_list : genForAlts.shopping_list,
+        alternatives: genForAlts.alternatives,
+        stats,
+      };
+      state.menuSavedStatus = { status: m.status, approved_by: m.approved_by, approved_at: m.approved_at };
+      state.menuDirty = false;
+    } else {
+      state.menuResult = await api("/api/menus/generate", { method: "POST", body: state.menuParams });
+      state.menuSavedStatus = null;
+      state.menuDirty = true;
+    }
   }
+
   const r = state.menuResult;
   const st = r.station;
   const w = r.weather;
   const mp = state.menuParams;
+  const savedInfo = state.menuSavedStatus;
+  let statusBannerCls = "info";
+  let statusBannerText = `New unsaved recommendation for <strong>${esc(st.name)} (${esc(st.id)})</strong> · Week <strong>${esc(fmtWeekRange(wk))}</strong>. Click <strong>Save and approve</strong> to push to the station.`;
+  if (state.menuDirty && savedInfo) {
+    statusBannerCls = "amber";
+    statusBannerText = `▲ <strong>Unsaved changes</strong> for <strong>${esc(st.name)} (${esc(st.id)})</strong> · Week <strong>${esc(fmtWeekRange(wk))}</strong>. Click <strong>Save and approve</strong> to update the station view.`;
+  } else if (savedInfo && savedInfo.status === "approved") {
+    statusBannerCls = "green";
+    statusBannerText = `✓ <strong>Approved &amp; live</strong> for <strong>${esc(st.name)} (${esc(st.id)})</strong> · Week <strong>${esc(fmtWeekRange(wk))}</strong>${savedInfo.approved_by ? ` · Approved by ${esc(savedInfo.approved_by)}` : ""}${savedInfo.approved_at ? ` on ${esc(fmtShortDate(String(savedInfo.approved_at).slice(0, 10)))}` : ""}.`;
+  } else if (savedInfo && savedInfo.status === "draft") {
+    statusBannerCls = "amber";
+    statusBannerText = `▲ <strong>Draft saved</strong> for <strong>${esc(st.name)} (${esc(st.id)})</strong> · Week <strong>${esc(fmtWeekRange(wk))}</strong>. Not yet approved — approve it to publish to the station.`;
+  }
 
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1>Menu planner (HQ)</h1>
-        <p>Plan, generate, customize, and approve weekly menus for all stations. Stations see approved menus as view-only.</p>
+        <p>Select a week and station, review or swap dishes, then approve to publish directly to Station In-Charge and Cook views.</p>
       </div>
       <div class="btn-group">
         <button type="button" class="btn btn-secondary" id="mn-save-draft">Save as draft</button>
+        <button type="button" class="btn btn-secondary" id="mn-save-all">Apply &amp; approve all ${state.meta?.stations?.length || 23}</button>
         <button type="button" class="btn btn-primary" id="mn-save-app">Save and approve</button>
       </div>
     </div>
+
+    ${renderWeekFilterBar(wk, { showNext: true })}
+    <div class="banner ${statusBannerCls}">${statusBannerText}</div>
 
     <div class="card">
       <div class="form-grid">
@@ -1309,7 +1473,7 @@ async function viewMenuPlanner(root) {
           <label class="check-line" style="margin:0;"><input type="checkbox" id="mp-nodairy" ${mp.excluded_allergens.includes("dairy") ? "checked" : ""} /><span>Dairy-free</span></label>
           <label class="check-line" style="margin:0;"><input type="checkbox" id="mp-noegg" ${mp.excluded_allergens.includes("eggs") ? "checked" : ""} /><span>Egg-free</span></label>
         </div>
-        <button type="button" class="btn btn-primary" id="mp-regen-btn">Generate recommendations</button>
+        <button type="button" class="btn btn-primary" id="mp-regen-btn">Generate fresh plan</button>
       </div>
     </div>
 
@@ -1383,13 +1547,30 @@ async function viewMenuPlanner(root) {
     </div>
   `;
 
+  bindWeekFilterBar(root, () => {
+    state.menuResult = null;
+    state.menuSavedStatus = null;
+    state.menuDirty = false;
+    viewMenuPlanner(root);
+  });
+
+  const stSel = document.getElementById("mp-st");
+  if (stSel) stSel.onchange = () => {
+    state.selectedStation = stSel.value;
+    state.menuParams.station_id = stSel.value;
+    state.menuResult = null;
+    state.menuSavedStatus = null;
+    state.menuDirty = false;
+    viewMenuPlanner(root);
+  };
+
   document.getElementById("mp-regen-btn").onclick = async () => {
     const allergens = [];
     if (document.getElementById("mp-nodairy").checked) allergens.push("dairy");
     if (document.getElementById("mp-noegg").checked) allergens.push("eggs");
     state.menuParams = {
       station_id: document.getElementById("mp-st").value,
-      week_start: state.meta.week_start,
+      week_start: wk,
       target_calories: Number(document.getElementById("mp-cal").value) || 2800,
       budget_per_day: Number(document.getElementById("mp-bud").value) || 450,
       location_importance: document.getElementById("mp-loc").value,
@@ -1400,6 +1581,8 @@ async function viewMenuPlanner(root) {
       excluded_allergens: allergens,
     };
     state.menuResult = await api("/api/menus/generate", { method: "POST", body: state.menuParams });
+    state.menuDirty = true;
+    toast(`Generated fresh recommendation for ${state.menuResult.station.name} (${fmtWeekRange(wk)}).`, "ok");
     viewMenuPlanner(root);
   };
 
@@ -1408,25 +1591,69 @@ async function viewMenuPlanner(root) {
       const res = await api("/api/menus/save", {
         method: "POST",
         body: {
-          station_id: state.menuParams.station_id,
-          week_start: state.menuParams.week_start,
+          station_id: sid,
+          week_start: wk,
           status,
-          target_calories: state.menuParams.target_calories,
-          budget_per_day: state.menuParams.budget_per_day,
-          location_importance: state.menuParams.location_importance,
-          activity_profile: state.menuParams.activity_profile,
-          weather_mode: state.menuParams.weather_mode,
+          target_calories: Number(document.getElementById("mp-cal")?.value) || state.menuParams.target_calories,
+          budget_per_day: Number(document.getElementById("mp-bud")?.value) || state.menuParams.budget_per_day,
+          location_importance: document.getElementById("mp-loc")?.value || state.menuParams.location_importance,
+          activity_profile: document.getElementById("mp-act")?.value || state.menuParams.activity_profile,
+          weather_mode: document.getElementById("mp-wmode")?.value || state.menuParams.weather_mode,
           weather: r.weather,
           plan: r.plan,
           shopping_list: r.shopping_list,
           stats: r.stats,
         },
       });
+      await refreshMeta();
+      state.menuSavedStatus = { status: res.status, approved_by: res.approved_by, approved_at: res.approved_at };
+      state.menuDirty = false;
       toast(res.message, "ok");
+      viewMenuPlanner(root);
     } catch (err) { toast(err.message, "err"); }
   };
   document.getElementById("mn-save-draft").onclick = () => saveMenu("draft");
   document.getElementById("mn-save-app").onclick = () => saveMenu("approved");
+  document.getElementById("mn-save-all").onclick = () => {
+    const count = state.meta?.stations?.length || 23;
+    openModal(
+      `Approve menu for all ${count} stations?`,
+      `Target week: ${fmtWeekRange(wk)} (${wk})`,
+      `<div class="banner amber">This will overwrite and publish the current dish grid as <strong>approved</strong> for all ${count} stations for <strong>${esc(fmtWeekRange(wk))}</strong>.</div>
+       <div class="btn-group">
+         <button type="button" class="btn btn-primary" id="mn-all-confirm">Approve for all ${count} stations</button>
+         <button type="button" class="btn btn-secondary" id="mn-all-cancel">Cancel</button>
+       </div>`
+    );
+    document.getElementById("mn-all-cancel").onclick = closeModal;
+    document.getElementById("mn-all-confirm").onclick = async () => {
+      try {
+        const res = await api("/api/menus/save-all", {
+          method: "POST",
+          body: {
+            confirmed: true,
+            week_start: wk,
+            status: "approved",
+            target_calories: Number(document.getElementById("mp-cal")?.value) || state.menuParams.target_calories,
+            budget_per_day: Number(document.getElementById("mp-bud")?.value) || state.menuParams.budget_per_day,
+            location_importance: document.getElementById("mp-loc")?.value || state.menuParams.location_importance,
+            activity_profile: document.getElementById("mp-act")?.value || state.menuParams.activity_profile,
+            weather_mode: document.getElementById("mp-wmode")?.value || state.menuParams.weather_mode,
+            weather: r.weather,
+            plan: r.plan,
+            shopping_list: r.shopping_list,
+            stats: r.stats,
+          },
+        });
+        closeModal();
+        await refreshMeta();
+        state.menuSavedStatus = { status: res.status, approved_by: res.approved_by, approved_at: res.approved_at };
+        state.menuDirty = false;
+        toast(res.message, "ok");
+        viewMenuPlanner(root);
+      } catch (err) { toast(err.message, "err"); }
+    };
+  };
 
   root.querySelectorAll(".menu-cell").forEach((cell) => {
     cell.onclick = () => {
@@ -1449,21 +1676,18 @@ async function viewMenuPlanner(root) {
           <td><button type="button" class="btn btn-secondary btn-sm" data-swap-id="${esc(a.id)}">${a.id === cur.id ? "Selected" : "Use"}</button></td>
         </tr>`).join("")}</tbody></table></div>
       `;
-      openModal(`${day} · ${mt.toUpperCase()}`, `Factor breakdown & alternatives for ${st.name}`, html);
+      openModal(`${day} · ${mt.toUpperCase()}`, `Factor breakdown & alternatives for ${st.name} (${fmtWeekRange(wk)})`, html);
       document.querySelectorAll("[data-swap-id]").forEach((sb) => {
         sb.onclick = () => {
           const picked = alts.find((x) => x.id === sb.getAttribute("data-swap-id"));
           if (picked) {
             state.menuResult.plan[day][mt] = picked;
-            const m = state.menuResult.plan[day];
-            const dt = state.menuResult.daily_totals.find((x) => x.day === day);
-            if (dt) {
-              dt.calories = m.breakfast.calories + m.lunch.calories + m.dinner.calories;
-              dt.cost_rs = m.breakfast.cost_rs + m.lunch.cost_rs + m.dinner.cost_rs;
-              dt.cal_within_12 = Math.abs(dt.calories - state.menuParams.target_calories) / state.menuParams.target_calories <= 0.12;
-            }
+            const recalc = _recalcMenuTotalsAndStats(state.menuResult.plan, state.menuParams.target_calories, state.menuResult.stats);
+            state.menuResult.daily_totals = recalc.daily_totals;
+            state.menuResult.stats = recalc.stats;
+            state.menuDirty = true;
             closeModal();
-            toast(`Swapped ${day} ${mt} to ${picked.name}.`, "ok");
+            toast(`Swapped ${day} ${mt} to ${picked.name}. Click Save and approve to publish.`, "ok");
             viewMenuPlanner(root);
           }
         };
@@ -1477,7 +1701,8 @@ async function viewMenuPlanner(root) {
 // ============================================================
 async function viewMeals(root) {
   const sid = state.user.station_id || state.selectedStation;
-  const data = await api(`/api/meals?station_id=${encodeURIComponent(sid)}&date=${encodeURIComponent(state.meta.today)}`);
+  const activeDate = state.mealDate || state.meta.today;
+  const data = await api(`/api/meals?station_id=${encodeURIComponent(sid)}&date=${encodeURIComponent(activeDate)}`);
   const loggedMap = {};
   data.logs.forEach((l) => { loggedMap[l.meal_type] = l; });
   const slot = state.mealSlot;
@@ -1495,11 +1720,15 @@ async function viewMeals(root) {
         <h1>Log a meal</h1>
         <p>Logging a meal automatically deducts the ingredients used from stock and updates your stock value balance.</p>
       </div>
-      <div class="subtle">Present today: <strong>${data.people_present}</strong> ${data.attendance_locked ? '<span style="color:var(--ok);font-weight:600;">(from saved attendance)</span>' : '<span style="color:var(--warn);font-weight:600;">(attendance not saved yet — full roster)</span>'}</div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <input type="date" id="ml-date" value="${esc(data.date)}" style="width:148px;" aria-label="Meal date" />
+        <div class="subtle">Present: <strong>${data.people_present}</strong> ${data.attendance_locked ? '<span style="color:var(--ok);font-weight:600;">(saved attendance)</span>' : '<span style="color:var(--warn);font-weight:600;">(full roster)</span>'}</div>
+      </div>
     </div>
+    ${renderWeekFilterBar(snapWeekMonday(data.date))}
     <div class="kpi-grid">
       <div class="kpi teal"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">Updates immediately when meal is saved</div></div>
-      <div class="kpi amber"><div class="kpi-label">Meal stock consumed</div><div class="kpi-val">${fmtRs(b.meal_stock_cost || 0)}</div><div class="kpi-sub">${data.logs.length} of 3 meals logged today</div></div>
+      <div class="kpi amber"><div class="kpi-label">Meal stock consumed</div><div class="kpi-val">${fmtRs(b.meal_stock_cost || 0)}</div><div class="kpi-sub">${data.logs.length} of 3 meals logged on ${esc(data.date)}</div></div>
       <div class="kpi green"><div class="kpi-label">Remaining cash budget</div><div class="kpi-val">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">Allocated ${fmtRs(b.total_allocated || 0)}</div></div>
     </div>
     <div class="card">
@@ -1522,7 +1751,19 @@ async function viewMeals(root) {
           </table></div>` : ""}
       ` : `
         <div class="card-title"><span class="step-num">2</span> What was served for ${slot}?</div>
-        <div class="banner info"><strong>HQ-approved menu for today:</strong> ${esc(planned)}</div>
+        ${(() => {
+          const pm = data.planned_menu || {};
+          if (pm.status === "approved" && !pm.is_fallback) {
+            return `<div class="banner green"><strong>HQ-approved menu for this week (${esc(pm.menu_week || "")}):</strong> ${esc(planned)}${pm.approved_by ? ` <span class="subtle">· Approved by ${esc(pm.approved_by)}</span>` : ""}</div>`;
+          }
+          if (pm.status === "draft" && !pm.is_fallback) {
+            return `<div class="banner amber"><strong>Draft menu (not yet approved by HQ) for ${esc(pm.menu_week || "")}:</strong> ${esc(planned)}</div>`;
+          }
+          if (pm.status === "approved" && pm.is_fallback) {
+            return `<div class="banner amber"><strong>No menu approved for ${esc(snapWeekMonday(data.date))} yet — showing prior approved menu (${esc(pm.menu_week || "")}):</strong> ${esc(planned)}</div>`;
+          }
+          return `<div class="banner info"><strong>Default menu (no HQ-approved menu saved yet):</strong> ${esc(planned)}</div>`;
+        })()}
         <div class="radio-row">
           <label class="radio-label"><input type="radio" name="ml-plan" value="yes" checked /> Yes, as planned</label>
           <label class="radio-label"><input type="radio" name="ml-plan" value="no" /> No, it was different</label>
@@ -1548,6 +1789,15 @@ async function viewMeals(root) {
       `}
     </div>
   `;
+  bindWeekFilterBar(root, () => viewMeals(root));
+  const mlDateEl = document.getElementById("ml-date");
+  if (mlDateEl) mlDateEl.onchange = (e) => {
+    if (e.target.value) {
+      state.mealDate = e.target.value;
+      state.selectedWeek = snapWeekMonday(e.target.value);
+      viewMeals(root);
+    }
+  };
   root.querySelectorAll("[data-slot]").forEach((b) => { b.onclick = () => { state.mealSlot = b.getAttribute("data-slot"); viewMeals(root); }; });
   if (!existing) {
     const updatePreview = () => {
@@ -1888,7 +2138,8 @@ function hqExportCsv(stations, weekStart) {
 }
 
 async function viewHqOverview(root) {
-  const data = await api("/api/hq/overview");
+  const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start) : state.selectedWeek;
+  const data = await api(`/api/hq/overview?week_start=${encodeURIComponent(wk)}`);
   const allStations = data.stations || [];
   if (!hqOverviewState.mapView && window.MMASMap) {
     const vb = window.MMASMap.getPresetViewBox("all");
@@ -1957,6 +2208,9 @@ async function viewHqOverview(root) {
         </div>
       </div>
 
+      ${renderWeekFilterBar(wk)}
+      ${!data.week_has_data ? `<div class="banner info">No operational entries recorded yet for week <strong>${esc(data.week_start)} to ${esc(data.week_end)}</strong> (${data.summary?.visits_scheduled || 0} follow-up inspection visit(s) scheduled). Switch to <strong>Previous week</strong> to view the fully populated weekly report.</div>` : ""}
+
       <!-- Multi-faceted filter toolbar -->
       <div class="card hq-filter-card">
         <div class="hq-filter-top">
@@ -1982,7 +2236,7 @@ async function viewHqOverview(root) {
             <label for="hq-f-type">Station type</label>
             <select id="hq-f-type">
               <option value="">All types</option>
-              ${["DES", "MES", "Sub-Office", "HQ"].map((t) => `<option value="${t}" ${f.stationType === t ? "selected" : ""}>${t}</option>`).join("")}
+              ${["DES"].map((t) => `<option value="${t}" ${f.stationType === t ? "selected" : ""}>${t}</option>`).join("")}
             </select>
           </div>
           <div class="hq-filter-field">
@@ -2075,7 +2329,7 @@ async function viewHqOverview(root) {
         <div class="hq-main-split ${f.viewMode === "map_only" ? "map-only" : ""}">
           <div class="card pk-map-card">
             <div class="pk-map-head">
-              <div class="card-title" style="margin:0;">Pakistan DES / MES Locations (${filtered.length} highlighted)</div>
+              <div class="card-title" style="margin:0;">Pakistan DES Locations (${filtered.length} highlighted)</div>
               <div class="pk-map-controls">
                 <select id="pk-color-by" title="Color circles by">
                   <option value="score" ${f.colorBy === "score" ? "selected" : ""}>Color: Warning score</option>
@@ -2246,6 +2500,8 @@ async function viewHqOverview(root) {
       });
     }
 
+    bindWeekFilterBar(root, () => viewHqOverview(root));
+
     // Wire filter controls
     const searchEl = document.getElementById("hq-f-search");
     if (searchEl) {
@@ -2392,41 +2648,70 @@ async function openStationDossier(sid, weekStart) {
 
     const renderTabContent = (tab) => {
       if (tab === "weekly") {
+        const attDaysList = d.attendance_days || [];
+        const fr = d.fund_release;
+        const visitsList = d.visits || [];
+        const findingsList = d.findings || [];
         return `
           <div class="kpi-grid" style="margin-bottom:12px;">
-            <div class="kpi"><div class="kpi-label">Allocated budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">opening + released</div></div>
+            <div class="kpi"><div class="kpi-label">Allocated budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">${fr ? `AO released ${fmtRs(fr.released_amount)}` : "No AO release yet"}</div></div>
             <div class="kpi amber"><div class="kpi-label">Total purchases</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.total_purchases || 0)}</div><div class="kpi-sub">${d.purchases.length} record(s)</div></div>
-            <div class="kpi ${(b.remaining_budget || 0) < 0 ? "red" : "green"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">stock val: ${fmtRs(b.current_stock_value || 0)}</div></div>
+            <div class="kpi ${(b.remaining_budget || 0) < 0 ? "red" : "green"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val" style="font-size:20px;">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">closing stock: ${fmtRs(b.current_stock_value || 0)}</div></div>
             <div class="kpi teal"><div class="kpi-label">Attendance logged</div><div class="kpi-val" style="font-size:20px;">${d.attendance_days_logged || 0} / 7</div><div class="kpi-sub">week ${esc(d.week_start || "")}</div></div>
           </div>
 
           <div class="two-col" style="margin-bottom:12px;">
             <div class="card" style="margin:0;">
-              <div class="card-title">Station report &amp; audit status</div>
+              <div class="card-title">Station report &amp; HQ audit status</div>
               ${rep ? `
                 <div class="banner ${rep.status === "approved" ? "green" : rep.status === "audit_flagged" ? "red" : "teal"}" style="margin:0;">
                   <strong>#${rep.id} · ${esc(rep.title)}</strong><br>
                   Status: <strong style="text-transform:capitalize;">${esc(rep.status.replace(/_/g, " "))}</strong> · Sent by ${esc(rep.submitted_by)}
                   ${rep.review_note ? `<div class="subtle" style="margin-top:4px;">Note: ${esc(rep.review_note)}</div>` : ""}
                 </div>
-              ` : `<div class="banner amber" style="margin:0;">No weekly station report submitted yet for this station.</div>`}
+              ` : `<div class="banner amber" style="margin:0;">No weekly station report submitted for week ${esc(d.week_start)}.</div>`}
               <div style="margin-top:10px;font-size:13px;">
-                <strong>Open / overdue findings:</strong> ${d.findings.filter((x) => x.status === "open").length} open, ${d.findings.filter((x) => x.status === "overdue").length} overdue, ${d.findings.filter((x) => x.status === "closed").length} closed
+                <strong>Findings this week:</strong> ${findingsList.filter((x) => x.status === "open").length} open · ${findingsList.filter((x) => x.status === "overdue").length} overdue · <span class="st-text st-green">${findingsList.filter((x) => x.status === "closed").length} resolved</span>
+              </div>
+              <div style="margin-top:4px;font-size:13px;">
+                <strong>Inspector visits:</strong> ${visitsList.filter((v) => v.status === "completed").length} completed · ${visitsList.filter((v) => v.status === "scheduled").length} scheduled
               </div>
               <div style="margin-top:4px;font-size:13px;">
                 <strong>Stock health:</strong> <span class="st-text st-red">${stk.low} low</span> · <span class="st-text st-amber">${stk.amber} amber</span> · <span class="st-text st-green">${stk.ok} OK</span>
               </div>
             </div>
             <div class="card" style="margin:0;">
-              <div class="card-title">Anonymous meal feedback</div>
-              <div class="banner info" style="margin-top:0;">${fb.hidden ? `${fb.count} ratings — average hidden below 5 threshold` : `Average <strong>${fb.average} / 5</strong> across ${fb.count} anonymous ratings`}</div>
-              <div class="subtle">Coords: <span class="mono">${Number(st.lat).toFixed(2)}°N, ${Number(st.lon).toFixed(2)}°E</span> · Elev: ${st.elevation_m || 0} m · Dec avg: ${st.avg_temp_dec || 18}°C / ${st.humidity_dec || 48}% humidity</div>
-              <div class="subtle" style="margin-top:3px;">Price index: ${st.price_index || 1.0}× · ${st.is_coastal ? "Coastal station" : "Inland station"} · ${st.local_staples || ""}</div>
+              <div class="card-title">Account Officer &amp; feedback</div>
+              <div class="banner info" style="margin-top:0;">${fr ? `<strong>Released by ${esc(fr.approved_by)}:</strong> ${fmtRs(fr.released_amount)} (${fr.person_days} eligible person-days, ${fr.excluded_days} excluded)<br><span class="subtle">Opening: ${fmtRs(fr.balance_carried_in)} · Closing cash: ${fmtRs(fr.balance_carried_out)}</span>` : "No fund release recorded for this week yet."}</div>
+              <div class="banner info" style="margin-top:6px;">${fb.hidden ? `${fb.count} ratings — average hidden below 5 threshold` : `Anonymous feedback: <strong>${fb.average} / 5</strong> across ${fb.count} ratings`}</div>
+              <div class="subtle">Coords: <span class="mono">${Number(st.lat).toFixed(2)}°N, ${Number(st.lon).toFixed(2)}°E</span> · Elev: ${st.elevation_m || 0} m · Price index: ${st.price_index || 1.0}×</div>
             </div>
           </div>
 
-          <div class="card-title">Recent bulk ration deliveries</div>
-          ${d.deliveries.length === 0 ? `<div class="subtle" style="margin-bottom:10px;">No ration deliveries recorded yet.</div>` : `
+          ${attDaysList.length ? `
+            <div class="card-title">Daily attendance breakdown (${attDaysList.length} day(s))</div>
+            <div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Date</th><th class="num">Present</th><th class="num">Temp duty</th><th class="num">Away</th><th class="num">Eligible</th></tr></thead>
+            <tbody>${attDaysList.map((a) => `<tr><td class="mono">${esc(a.date)}</td><td class="num">${a.present}</td><td class="num">${a.temp_duty}</td><td class="num muted">${a.away}</td><td class="num"><strong>${a.eligible}</strong></td></tr>`).join("")}</tbody></table></div>
+          ` : ""}
+
+          ${findingsList.length ? `
+            <div class="card-title">Flags &amp; HQ resolutions (${findingsList.length})</div>
+            <div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Severity</th><th>Finding</th><th>Status / Resolution</th></tr></thead>
+            <tbody>${findingsList.map((f) => `<tr class="${f.status === "overdue" ? "row-bad" : f.status === "open" ? "row-warn" : ""}">
+              <td class="st-text ${f.severity === "high" ? "st-red" : "st-amber"}">${esc(f.severity)}</td>
+              <td>${esc(f.finding)}<div class="subtle">Owner: ${esc(f.responsible_person)} · Due ${esc(f.deadline)}</div></td>
+              <td><span class="st-text ${f.status === "closed" ? "st-green" : f.status === "overdue" ? "st-red" : "st-amber"}">${esc(f.status)}</span>${f.resolved_by ? `<div class="subtle">By ${esc(f.resolved_by)}: ${esc(f.resolution_note || "")}</div>` : ""}</td>
+            </tr>`).join("")}</tbody></table></div>
+          ` : ""}
+
+          ${visitsList.length ? `
+            <div class="card-title">Inspector visits (${visitsList.length})</div>
+            <div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Date</th><th>Status</th><th>Summary / Notes</th></tr></thead>
+            <tbody>${visitsList.map((v) => `<tr><td class="mono">${esc(v.visit_date)}</td><td class="st-text ${v.status === "completed" ? "st-green" : "st-amber"}">${esc(v.status)}</td><td class="subtle">${esc(v.findings_summary || v.note || "—")}${v.completed_by ? ` (by ${esc(v.completed_by)})` : ""}</td></tr>`).join("")}</tbody></table></div>
+          ` : ""}
+
+          <div class="card-title">Bulk ration deliveries (${d.deliveries.length})</div>
+          ${d.deliveries.length === 0 ? `<div class="subtle" style="margin-bottom:10px;">No ration deliveries recorded for this week.</div>` : `
             <div class="table-wrap" style="margin-bottom:12px;"><table><thead><tr><th>Date</th><th>Item</th><th class="num">Sent</th><th class="num">Weighed</th><th class="num">Short %</th><th>Checkers</th></tr></thead>
             <tbody>${d.deliveries.map((x) => `<tr class="${x.is_shortage_flag ? "row-bad" : ""}"><td>${esc(x.date)}</td><td>${esc(x.item_name)}</td><td class="num">${x.qty_sent} ${esc(x.unit)}</td><td class="num">${x.qty_weighed}</td><td class="num ${x.is_shortage_flag ? "st-text st-red" : ""}">${x.shortage_pct}%</td><td class="subtle">${esc(x.checker_1)} + ${esc(x.checker_2)}</td></tr>`).join("")}</tbody></table></div>
           `}
@@ -2454,7 +2739,7 @@ async function openStationDossier(sid, weekStart) {
           `;
       }
       if (tab === "meals_stock") {
-        const lowItems = (stk.items || []).filter((x) => x.status !== "ok");
+        const lowItems = (stk.items || []).filter((x) => x.status !== "enough");
         return `
           <div class="card-title">Recent meals logged (${d.meals.length})</div>
           ${d.meals.length === 0 ? `<div class="subtle" style="margin-bottom:12px;">No meals logged yet for this week.</div>` : `
@@ -2547,50 +2832,58 @@ async function openStationDossier(sid, weekStart) {
 // WORKFLOW 15: AUDIT VISITS & FINDINGS
 // ============================================================
 async function viewAudit(root) {
-  const data = await api("/api/audit");
+  const wk = state.selectedWeek;
+  const data = await api(`/api/audit?week_start=${encodeURIComponent(wk)}`);
   const isHq = state.user.role === "hq";
+  const defaultWk = wk === "all" ? (state.meta.previous_week_start || "2026-12-21") : wk;
   root.innerHTML = `
     <div class="page-head">
       <div>
-        <h1>Audit</h1>
-        <p>Visits, findings, and follow-up. Auditors add findings without altering original station records.</p>
+        <h1>Audit &amp; inspections</h1>
+        <p>Flags raised, HQ resolutions, inspector visits, and follow-up. Auditors add findings without altering original station records.</p>
       </div>
     </div>
+    ${renderWeekFilterBar(wk, { allowAll: true })}
     <div class="kpi-grid">
-      <div class="kpi amber"><div class="kpi-label">Open</div><div class="kpi-val">${data.counts.open}</div></div>
+      <div class="kpi amber"><div class="kpi-label">Open flags</div><div class="kpi-val">${data.counts.open}</div></div>
       <div class="kpi red"><div class="kpi-label">Overdue</div><div class="kpi-val">${data.counts.overdue}</div></div>
-      <div class="kpi"><div class="kpi-label">Scheduled visits</div><div class="kpi-val">${data.counts.scheduled}</div></div>
-      <div class="kpi green"><div class="kpi-label">Closed</div><div class="kpi-val">${data.counts.closed}</div></div>
+      <div class="kpi green"><div class="kpi-label">Resolved by HQ</div><div class="kpi-val">${data.counts.closed}</div></div>
+      <div class="kpi teal"><div class="kpi-label">Visits completed / sched.</div><div class="kpi-val">${data.counts.completed || 0} / ${data.counts.scheduled || 0}</div></div>
     </div>
     <div class="card">
-      <div class="card-title">Findings board</div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Station</th><th>Finding</th><th>Severity</th><th>Owner / Deadline</th><th>Status</th><th>Update</th></tr></thead>
-          <tbody>
-            ${data.findings.map((f) => `<tr class="${f.status === "overdue" ? "row-bad" : f.status === "open" ? "row-warn" : ""}">
-              <td><strong>${esc(f.station_id)}</strong><div class="subtle">${esc(f.station_name)}</div></td>
-              <td>${esc(f.finding)}</td>
-              <td class="st-text ${f.severity === "high" ? "st-red" : f.severity === "medium" ? "st-amber" : "st-slate"}">${esc(f.severity)}</td>
-              <td class="subtle">${esc(f.responsible_person)}<br>Due ${esc(f.deadline)}</td>
-              <td><span class="st-text ${f.status === "closed" ? "st-green" : f.status === "overdue" ? "st-red" : "st-amber"}">${esc(f.status)}</span></td>
-              <td>
-                <select class="au-fstatus" data-fid="${f.id}" style="width:115px;">
-                  <option value="open" ${f.status === "open" ? "selected" : ""}>Open</option>
-                  <option value="overdue" ${f.status === "overdue" ? "selected" : ""}>Overdue</option>
-                  <option value="closed" ${f.status === "closed" ? "selected" : ""}>Closed</option>
-                </select>
-              </td>
-            </tr>`).join("")}
-          </tbody>
-        </table>
-      </div>
+      <div class="card-title">Findings &amp; HQ resolutions (${data.findings.length})</div>
+      ${data.findings.length === 0 ? `<div class="subtle">No findings recorded for the selected week.</div>` : `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Station / Week</th><th>Finding</th><th>Severity</th><th>Owner / Deadline</th><th>Status &amp; resolution</th><th>Update</th></tr></thead>
+            <tbody>
+              ${data.findings.map((f) => `<tr class="${f.status === "overdue" ? "row-bad" : f.status === "open" ? "row-warn" : ""}">
+                <td><strong>${esc(f.station_id)}</strong><div class="subtle">${esc(f.station_name)}</div><div class="mono subtle">${esc(f.week_start || "")}</div></td>
+                <td>${esc(f.finding)}${f.source_type ? `<div class="subtle">Source: ${esc(String(f.source_type).replace(/_/g, " "))}</div>` : ""}</td>
+                <td class="st-text ${f.severity === "high" ? "st-red" : f.severity === "medium" ? "st-amber" : "st-slate"}">${esc(f.severity)}</td>
+                <td class="subtle">${esc(f.responsible_person)}<br>Due ${esc(f.deadline)}</td>
+                <td>
+                  <span class="st-text ${f.status === "closed" ? "st-green" : f.status === "overdue" ? "st-red" : "st-amber"}">${esc(f.status)}</span>
+                  ${f.resolved_by ? `<div class="subtle" style="margin-top:3px;">By ${esc(f.resolved_by)}: ${esc(f.resolution_note || "Resolved")}</div>` : ""}
+                </td>
+                <td>
+                  <select class="au-fstatus" data-fid="${f.id}" style="width:115px;">
+                    <option value="open" ${f.status === "open" ? "selected" : ""}>Open</option>
+                    <option value="overdue" ${f.status === "overdue" ? "selected" : ""}>Overdue</option>
+                    <option value="closed" ${f.status === "closed" ? "selected" : ""}>Closed</option>
+                  </select>
+                </td>
+              </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      `}
     </div>
     <div class="two-col">
       ${isHq ? `<div class="card">
         <div class="card-title"><span class="step-num">1</span> Schedule a surprise visit</div>
-        <div class="form-row"><label for="av-st">Station</label><select id="av-st">${stationOptionsHtml("S13")}</select></div>
-        <div class="form-row"><label for="av-date">Date</label><input type="date" id="av-date" value="2026-12-30" /></div>
+        <div class="form-row"><label for="av-st">Station</label><select id="av-st">${stationOptionsHtml("S19")}</select></div>
+        <div class="form-row"><label for="av-date">Date</label><input type="date" id="av-date" value="${esc(wk === "all" ? (state.meta.today || "2026-12-29") : shiftDate(wk, 2))}" /></div>
         <div class="form-row"><label for="av-note">Note for audit team</label><input type="text" id="av-note" placeholder="Verify bills & weighing register" /></div>
         <button type="button" class="btn btn-primary" id="av-save-btn">Schedule surprise visit</button>
       </div>` : ""}
@@ -2602,24 +2895,80 @@ async function viewAudit(root) {
         </div>
         <div class="form-row"><label for="af-text">Finding description</label><textarea id="af-text" placeholder="Describe proof checked and gap found"></textarea></div>
         <div class="form-grid">
-          <div class="form-row"><label for="af-owner">Responsible person</label><input type="text" id="af-owner" placeholder="Subedar Saleem (S19)" /></div>
-          <div class="form-row"><label for="af-due">Deadline</label><input type="date" id="af-due" value="2027-01-10" /></div>
+          <div class="form-row"><label for="af-owner">Responsible person</label><input type="text" id="af-owner" placeholder="SI (S19)" /></div>
+          <div class="form-row"><label for="af-due">Deadline</label><input type="date" id="af-due" value="${esc(shiftDate(defaultWk, 14))}" /></div>
         </div>
         <button type="button" class="btn btn-primary" id="af-save-btn">Add finding</button>
       </div>
     </div>
-    <div class="card"><div class="card-title">Scheduled &amp; past visits</div>
-      <div class="table-wrap"><table><thead><tr><th>Station</th><th>Date</th><th>Note</th><th>Scheduled by</th><th>Status</th></tr></thead>
-      <tbody>${data.visits.map((v) => `<tr><td><strong>${esc(v.station_name)}</strong></td><td>${esc(v.visit_date)}</td><td>${esc(v.note || "—")}</td><td class="subtle">${esc(v.scheduled_by)}</td><td class="st-text ${v.status === "completed" ? "st-green" : "st-slate"}">${esc(v.status)}</td></tr>`).join("")}</tbody></table></div>
+    <div class="card"><div class="card-title">Inspector visits (${data.visits.length})</div>
+      ${data.visits.length === 0 ? `<div class="subtle">No inspection visits scheduled or completed in the selected week.</div>` : `
+        <div class="table-wrap"><table><thead><tr><th>Station</th><th>Date / Week</th><th>Note &amp; summary</th><th>Inspector</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${data.visits.map((v) => `<tr>
+          <td><strong>${esc(v.station_name)}</strong></td>
+          <td class="mono">${esc(v.visit_date)}<div class="subtle">${esc(v.week_start || "")}</div></td>
+          <td>${esc(v.note || "—")}${v.findings_summary ? `<div class="subtle" style="margin-top:3px;"><strong>Summary:</strong> ${esc(v.findings_summary)}</div>` : ""}</td>
+          <td class="subtle">${esc(v.completed_by || v.scheduled_by)}</td>
+          <td class="st-text ${v.status === "completed" ? "st-green" : v.status === "cancelled" ? "st-slate" : "st-amber"}">${esc(v.status)}</td>
+          <td>${v.status === "scheduled" ? `<button type="button" class="btn btn-secondary btn-sm" data-vid-done="${v.id}">Mark completed</button>` : "—"}</td>
+        </tr>`).join("")}</tbody></table></div>
+      `}
     </div>
   `;
+  bindWeekFilterBar(root, () => viewAudit(root));
+  const afStEl = document.getElementById("af-st");
+  const afOwnerEl = document.getElementById("af-owner");
+  if (afStEl && afOwnerEl) {
+    afStEl.onchange = () => { afOwnerEl.placeholder = `SI (${afStEl.value})`; };
+  }
   root.querySelectorAll(".au-fstatus").forEach((sel) => {
     sel.onchange = async () => {
+      const fid = sel.getAttribute("data-fid");
+      if (sel.value === "closed") {
+        openModal(
+          "Resolve audit finding",
+          `Finding #${fid} · Enter verification note before closing`,
+          `<div class="form-row"><label for="af-res-note">Resolution note</label><textarea id="af-res-note" rows="3" placeholder="Verified corrective action and supporting proof.">Verified corrective action and supporting proof.</textarea></div>
+           <div class="btn-group"><button type="button" class="btn btn-primary" id="af-res-confirm">Close finding</button><button type="button" class="btn btn-secondary" id="af-res-cancel">Cancel</button></div>`
+        );
+        document.getElementById("af-res-cancel").onclick = () => { closeModal(); viewAudit(root); };
+        document.getElementById("af-res-confirm").onclick = async () => {
+          const note = (document.getElementById("af-res-note")?.value || "").trim();
+          try {
+            const res = await api(`/api/audit/findings/${fid}`, { method: "PATCH", body: { status: "closed", resolution_note: note } });
+            closeModal();
+            toast(res.message, "ok");
+            viewAudit(root);
+          } catch (err) { toast(err.message, "err"); }
+        };
+        return;
+      }
       try {
-        const res = await api(`/api/audit/findings/${sel.getAttribute("data-fid")}`, { method: "PATCH", body: { status: sel.value } });
+        const res = await api(`/api/audit/findings/${fid}`, { method: "PATCH", body: { status: sel.value, resolution_note: "" } });
         toast(res.message, "ok");
         viewAudit(root);
       } catch (err) { toast(err.message, "err"); }
+    };
+  });
+  root.querySelectorAll("[data-vid-done]").forEach((btn) => {
+    btn.onclick = () => {
+      const vid = btn.getAttribute("data-vid-done");
+      openModal(
+        "Complete inspection visit",
+        `Visit #${vid} · Record outcome summary`,
+        `<div class="form-row"><label for="av-sum-note">Inspection summary</label><textarea id="av-sum-note" rows="3" placeholder="Verified bills, stock register, and weighing logs on site.">Verified bills, stock register, and weighing logs on site.</textarea></div>
+         <div class="btn-group"><button type="button" class="btn btn-primary" id="av-sum-confirm">Mark completed</button><button type="button" class="btn btn-secondary" id="av-sum-cancel">Cancel</button></div>`
+      );
+      document.getElementById("av-sum-cancel").onclick = closeModal;
+      document.getElementById("av-sum-confirm").onclick = async () => {
+        const summary = (document.getElementById("av-sum-note")?.value || "").trim();
+        try {
+          const res = await api(`/api/audit/visits/${vid}`, { method: "PATCH", body: { status: "completed", findings_summary: summary } });
+          closeModal();
+          toast(res.message, "ok");
+          viewAudit(root);
+        } catch (err) { toast(err.message, "err"); }
+      };
     };
   });
   const avBtn = document.getElementById("av-save-btn");
@@ -2636,6 +2985,7 @@ async function viewAudit(root) {
         method: "POST",
         body: {
           station_id: document.getElementById("af-st").value,
+          week_start: defaultWk,
           severity: document.getElementById("af-sev").value,
           finding: document.getElementById("af-text").value.trim(),
           responsible_person: document.getElementById("af-owner").value.trim(),
@@ -2652,18 +3002,28 @@ async function viewAudit(root) {
 // WORKFLOW 16: REPORTS, SECTION 10 TARGETS, CSV & AUDIT TRAIL
 // ============================================================
 async function viewReports(root) {
+  const wk = state.selectedWeek === "all" ? (state.meta.previous_week_start || state.meta.week_start) : state.selectedWeek;
   const tab = state.subTabs.reports || "targets";
   const [rep, trail] = await Promise.all([
-    api("/api/reports"),
-    api("/api/audit-trail"),
+    api(`/api/reports?week_start=${encodeURIComponent(wk)}`),
+    api(`/api/audit-trail?week_start=${encodeURIComponent(state.selectedWeek)}`),
   ]);
+  const sm = rep.summary || {};
   root.innerHTML = `
     <div class="page-head">
       <div>
         <h1>Reports &amp; success targets</h1>
-        <p>Weekly and monthly performance against the Section 10 design targets.</p>
+        <p>Weekly performance for <strong>${esc(rep.week_start)} to ${esc(rep.week_end)}</strong> against Section 10 design targets.</p>
       </div>
       <button type="button" class="btn btn-primary" id="rep-csv-btn">Download CSV</button>
+    </div>
+    ${renderWeekFilterBar(wk)}
+    ${!rep.week_has_data ? `<div class="banner info">No completed station activity recorded yet for week <strong>${esc(rep.week_start)} to ${esc(rep.week_end)}</strong>. Switch to <strong>Previous week</strong> for the complete weekly dataset.</div>` : ""}
+    <div class="kpi-grid">
+      <div class="kpi teal"><div class="kpi-label">Allocated by AO</div><div class="kpi-val">${fmtRs(sm.total_funds_allocated || 0)}</div><div class="kpi-sub">${(sm.total_person_days || 0).toLocaleString()} person-days</div></div>
+      <div class="kpi amber"><div class="kpi-label">Spent (purchases)</div><div class="kpi-val">${fmtRs(sm.total_spent || 0)}</div><div class="kpi-sub">Closing stock: ${fmtRs(sm.total_stock_value || 0)}</div></div>
+      <div class="kpi green"><div class="kpi-label">HQ flags raised / solved</div><div class="kpi-val">${sm.findings_raised || 0} / ${sm.findings_resolved || 0}</div><div class="kpi-sub">Sunday counts: ${sm.sunday_counts_done || 0} / ${rep.stations.length}</div></div>
+      <div class="kpi"><div class="kpi-label">Inspector visits</div><div class="kpi-val">${sm.visits_completed || 0} done</div><div class="kpi-sub">${sm.visits_scheduled || 0} scheduled</div></div>
     </div>
     <div class="tabs">
       <button type="button" class="tab-btn ${tab === "targets" ? "active" : ""}" id="rp-tab-tgt">Targets &amp; ${rep.stations.length}-station report</button>
@@ -2671,18 +3031,19 @@ async function viewReports(root) {
     </div>
     <div id="rp-body"></div>
   `;
+  bindWeekFilterBar(root, () => viewReports(root));
   document.getElementById("rp-tab-tgt").onclick = () => { state.subTabs.reports = "targets"; viewReports(root); };
   document.getElementById("rp-tab-trl").onclick = () => { state.subTabs.reports = "trail"; viewReports(root); };
   document.getElementById("rep-csv-btn").onclick = async () => {
     try {
-      const resp = await fetch("/api/reports/export-csv", { headers: { Authorization: "Bearer " + state.token } });
+      const resp = await fetch(`/api/reports/export-csv?week_start=${encodeURIComponent(wk)}`, { headers: { Authorization: "Bearer " + state.token } });
       if (!resp.ok) throw new Error("CSV export failed");
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url; a.download = "mmas_station_report.csv"; a.click();
+      a.href = url; a.download = `mmas_station_report_${wk}.csv`; a.click();
       URL.revokeObjectURL(url);
-      toast("Downloaded mmas_station_report.csv", "ok");
+      toast(`Downloaded mmas_station_report_${wk}.csv`, "ok");
     } catch (err) { toast(err.message, "err"); }
   };
 
@@ -2703,14 +3064,17 @@ async function viewReports(root) {
         <p class="subtle" style="margin-top:8px;">Records flagged waiting for HQ review: <strong>${rep.pending_conflicts}</strong></p>
       </div>
       <div class="card">
-        <div class="card-title">${rep.stations.length}-station monthly report</div>
+        <div class="card-title">${rep.stations.length}-station weekly report (${esc(rep.week_start)} to ${esc(rep.week_end)})</div>
         <div class="table-wrap">
-          <table><thead><tr><th>Station</th><th class="num">Personnel</th><th class="num">Est. meals</th><th class="num">Spent</th><th class="num">Cost / meal</th><th class="num">Avg rating</th><th class="num">Score</th></tr></thead>
+          <table><thead><tr><th>Station</th><th class="num">Att.</th><th class="num">Person-days</th><th class="num">Meals</th><th class="num">AO Funds</th><th class="num">Spent</th><th class="num">Stock val.</th><th class="num">Cost / meal</th><th class="num">Rating</th><th class="num">Score</th></tr></thead>
           <tbody>${rep.stations.map((s) => `<tr>
             <td><strong>${esc(s.station_id)}</strong> ${esc(s.short_name)}</td>
-            <td class="num">${s.personnel_count}</td>
-            <td class="num">${s.meals_logged_month.toLocaleString()}</td>
+            <td class="num">${s.attendance_days}/7</td>
+            <td class="num">${s.attendance_person_days}</td>
+            <td class="num">${s.meals_logged_week}</td>
+            <td class="num">${fmtRs(s.funds_approved_week)}</td>
             <td class="num">${fmtRs(s.total_spent)}</td>
+            <td class="num">${fmtRs(s.closing_stock_value)}</td>
             <td class="num">${fmtRs(s.cost_per_meal)}</td>
             <td class="num">${s.avg_rating != null ? s.avg_rating.toFixed(1) : `<span class="subtle">&lt;5 hidden</span>`}</td>
             <td class="num"><span class="st-text ${s.warning_level === "High" ? "st-red" : s.warning_level === "Medium" ? "st-amber" : "st-green"}">${s.warning_score} ${esc(s.warning_level)}</span></td>
@@ -2730,7 +3094,7 @@ async function viewReports(root) {
 // ============================================================
 async function viewSync(root) {
   const queue = getQueue();
-  const logsData = await api("/api/sync/logs");
+  const logsData = await api(`/api/sync/logs?week_start=${encodeURIComponent(state.selectedWeek)}`);
   const isHq = ["hq", "auditor"].includes(state.user.role);
   const limitLabel = { strong: "24h", weak: "72h", offline: "120h" }[state.signalQuality] || "72h";
 
@@ -2741,6 +3105,7 @@ async function viewSync(root) {
         <p>Work never stops without signal. Conflicting versions and future device clocks are always kept and flagged.</p>
       </div>
     </div>
+    ${renderWeekFilterBar(state.selectedWeek, { allowAll: true })}
     <div class="kpi-grid">
       <div class="kpi amber"><div class="kpi-label">Records waiting</div><div class="kpi-val">${queue.length}</div><div class="kpi-sub">on this device</div></div>
       <div class="kpi"><div class="kpi-label">Signal simulator</div><div class="kpi-val" style="text-transform:capitalize;">${esc(state.signalQuality)}</div><div class="kpi-sub">allowed delay: ${limitLabel}</div></div>
@@ -2779,13 +3144,14 @@ async function viewSync(root) {
           <td><strong>${esc(l.station_id)}</strong></td>
           <td>${esc(l.record_type)}<div class="subtle">${esc(l.device_id)}</div></td>
           <td class="mono">${esc(l.entered_at.slice(0,19))}<br>${esc(l.received_at.slice(0,19))}</td>
-          <td class="subtle">${esc(l.conflict_note)}</td>
+          <td class="subtle">${esc(l.conflict_note)}${l.resolved_by ? `<div class="subtle">Reviewed by ${esc(l.resolved_by)}</div>` : ""}</td>
           <td><span class="st-text ${l.status === "flagged" ? "st-red" : "st-green"}">${esc(l.status)}</span></td>
           ${isHq ? `<td>${l.status === "flagged" ? `<button type="button" class="btn btn-secondary btn-sm" data-res-sync="${l.id}">Mark reviewed</button>` : "—"}</td>` : ""}
         </tr>`).join("")}</tbody></table>
       </div>
     </div>
   `;
+  bindWeekFilterBar(root, () => viewSync(root));
   document.getElementById("sy-sig").onchange = (e) => {
     state.signalQuality = e.target.value;
     localStorage.setItem(SIGNAL_KEY, state.signalQuality);
@@ -2844,13 +3210,22 @@ function renderStationReportSnapshotHtml(summary, proofs) {
   const proofList = proofs || summary.proofs || [];
   const faceLabels = { "1": "Poor (1)", "2": "Not good (2)", "3": "OK (3)", "4": "Good (4)", "5": "Very good (5)" };
 
+  const attSum = summary.attendance_summary || {};
+  const fr = summary.fund_release || null;
+  const auditFindings = summary.audit_findings || [];
+  const auditVisits = summary.audit_visits || [];
   return `
     <div class="kpi-grid" style="margin-bottom:14px;">
-      <div class="kpi"><div class="kpi-label">Total allocated budget</div><div class="kpi-val">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">opening + funds released</div></div>
+      <div class="kpi"><div class="kpi-label">Total allocated budget</div><div class="kpi-val">${fmtRs(b.total_allocated || 0)}</div><div class="kpi-sub">${fr ? `AO released ${fmtRs(fr.released_amount)}` : "opening + funds released"}</div></div>
       <div class="kpi ${(b.total_purchases || 0) > (b.total_allocated || 0) ? "red" : "amber"}"><div class="kpi-label">Expenses (purchases)</div><div class="kpi-val">${fmtRs(summary.expenses_total || b.total_purchases || 0)}</div><div class="kpi-sub">${expenses.length} purchase record(s)</div></div>
       <div class="kpi ${(b.remaining_budget || 0) < 0 ? "red" : "green"}"><div class="kpi-label">Remaining budget</div><div class="kpi-val">${fmtRs(b.remaining_budget || 0)}</div><div class="kpi-sub">allocated minus spent</div></div>
-      <div class="kpi"><div class="kpi-label">Current stock value</div><div class="kpi-val">${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">meal usage cost: ${fmtRs(summary.meals_total_cost || b.meal_stock_cost || 0)}</div></div>
+      <div class="kpi teal"><div class="kpi-label">Attendance &amp; stock</div><div class="kpi-val">${attSum.days_logged ?? 0}/7 · ${fmtRs(b.current_stock_value || 0)}</div><div class="kpi-sub">${attSum.person_days ?? 0} person-days · meal cost ${fmtRs(summary.meals_total_cost || b.meal_stock_cost || 0)}</div></div>
     </div>
+    ${(auditFindings.length || auditVisits.length) ? `
+      <div class="banner info" style="margin-bottom:14px;">
+        <strong>HQ audit &amp; inspections this week:</strong> ${auditFindings.length} finding(s) (${auditFindings.filter((f) => f.status === "closed").length} resolved) · ${auditVisits.length} inspector visit(s) (${auditVisits.filter((v) => v.status === "completed").length} completed).
+      </div>
+    ` : ""}
 
     <div class="card" style="margin-bottom:14px;">
       <div class="card-title">1. Expenses &amp; purchase proofs (${expenses.length})</div>
@@ -2947,14 +3322,14 @@ function renderStationReportSnapshotHtml(summary, proofs) {
 async function viewStationReport(root) {
   const isSI = state.user.role === "station_in_charge";
   const canReview = ["hq", "auditor"].includes(state.user.role);
-  const weekStart = "2026-12-21";
+  const weekStart = state.selectedWeek === "all" ? (state.meta.previous_week_start || "2026-12-21") : state.selectedWeek;
 
   if (isSI) {
     const tab = state.subTabs.station_report || "generate";
     const sid = state.user.station_id || state.selectedStation || "S11";
     const [preview, hist] = await Promise.all([
       api(`/api/reports/station-preview?station_id=${encodeURIComponent(sid)}&week_start=${encodeURIComponent(weekStart)}`),
-      api("/api/reports/station"),
+      api(`/api/reports/station?week_start=${encodeURIComponent(state.selectedWeek)}`),
     ]);
     if (!root || !root.isConnected) return;
 
@@ -2968,12 +3343,14 @@ async function viewStationReport(root) {
           <button type="button" class="btn btn-secondary btn-sm" id="sr-print-btn">Print report</button>
         </div>
       </div>
+      ${renderWeekFilterBar(state.selectedWeek, { allowAll: true })}
       <div class="tabs">
         <button type="button" class="tab-btn ${tab === "generate" ? "active" : ""}" data-sr-tab="generate">Generate &amp; send report</button>
         <button type="button" class="tab-btn ${tab === "history" ? "active" : ""}" data-sr-tab="history">Submitted reports (${(hist.reports || []).length})</button>
       </div>
       <div id="sr-body"></div>
     `;
+    bindWeekFilterBar(root, () => viewStationReport(root));
     root.querySelectorAll("[data-sr-tab]").forEach((b) => {
       b.onclick = () => { state.subTabs.station_report = b.getAttribute("data-sr-tab"); viewStationReport(root); };
     });
@@ -3093,7 +3470,10 @@ async function viewStationReport(root) {
 
   // HQ / Auditor / Accounts view of submitted station reports
   const filterStatus = state.subTabs.station_report_filter || "";
-  const data = await api(`/api/reports/station${filterStatus ? `?status=${encodeURIComponent(filterStatus)}` : ""}`);
+  const qsParts = [];
+  if (filterStatus) qsParts.push(`status=${encodeURIComponent(filterStatus)}`);
+  qsParts.push(`week_start=${encodeURIComponent(state.selectedWeek)}`);
+  const data = await api(`/api/reports/station?${qsParts.join("&")}`);
   if (!root || !root.isConnected) return;
   const counts = data.counts || { submitted: 0, approved: 0, returned: 0, audit_flagged: 0 };
   const rows = data.reports || [];
@@ -3105,6 +3485,7 @@ async function viewStationReport(root) {
         <p>Inspect complete weekly station packages (expenses, stock ledger, meals, anonymous feedback, and proofs). Only HQ Officer (DC) can give final approval.</p>
       </div>
     </div>
+    ${renderWeekFilterBar(state.selectedWeek, { allowAll: true })}
     <div class="kpi-grid">
       <div class="kpi amber"><div class="kpi-label">Waiting review</div><div class="kpi-val">${counts.submitted}</div></div>
       <div class="kpi green"><div class="kpi-label">Approved</div><div class="kpi-val">${counts.approved}</div></div>
@@ -3134,6 +3515,7 @@ async function viewStationReport(root) {
       `}
     </div>
   `;
+  bindWeekFilterBar(root, () => viewStationReport(root));
   root.querySelectorAll("[data-sr-filter]").forEach((b) => {
     b.onclick = () => { state.subTabs.station_report_filter = b.getAttribute("data-sr-filter"); viewStationReport(root); };
   });
